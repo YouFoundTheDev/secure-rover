@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/rover-core",
+    "crates/station-sim",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+authors = ["Andrei-Cristian Popescu"]
+license = "MIT"
+

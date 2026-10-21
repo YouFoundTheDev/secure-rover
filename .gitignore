@@ -1,0 +1,7 @@
+target/
+**/target/
+/.DS_Store
+/certs/
+**/*.uf2
+**/*.elf
+**/*.bin
