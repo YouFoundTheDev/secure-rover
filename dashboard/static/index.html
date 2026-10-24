@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Secure Rover Dashboard</title>
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body>
+    <main class="shell">
+      <section class="status-band" aria-label="Rover status">
+        <div>
+          <p class="label">State</p>
+          <strong id="state">READY</strong>
+        </div>
+        <div class="threat-panel">
+          <p class="label">Threat</p>
+          <div class="threat-track" aria-hidden="true">
+            <span id="threatFill" class="threat-fill"></span>
+          </div>
+          <div class="threat-meta">
+            <span id="threatValue" class="metric-note">0%</span>
+            <span id="threatBadge" class="status-pill">Nominal</span>
+          </div>
+        </div>
+        <div>
+          <p class="label">Mode</p>
+          <strong id="mode">MANUAL</strong>
+        </div>
+        <div>
+          <p class="label">Sequence</p>
+          <strong id="sequence">0</strong>
+        </div>
+        <div>
+          <p class="label">Channel</p>
+          <strong id="channel">TLS</strong>
+        </div>
+      </section>
+
+      <section class="workspace">
+        <div class="panel controls" aria-label="Drive controls">
+          <div class="segmented" role="group" aria-label="Mode">
+            <button data-mode="MANUAL" class="active">Manual</button>
+            <button data-mode="PATROL">Patrol</button>
+            <button data-mode="HOLD">Hold</button>
+          </div>
+
+          <div class="pad" aria-label="Manual drive">
+            <button data-drive="forward">&uarr;</button>
+            <button data-drive="left">&larr;</button>
+            <button data-drive="stop">&block;</button>
+            <button data-drive="right">&rarr;</button>
+            <button data-drive="back">&darr;</button>
+          </div>
+
+          <div class="actions">
+            <button id="estop" class="danger">Emergency stop</button>
+            <button id="reset">Reset</button>
+          </div>
+        </div>
+
+        <div class="panel radar" aria-label="Radar">
+          <div class="radar-stage">
+            <canvas id="radar" width="520" height="320"></canvas>
+          </div>
+          <div class="radar-readout">
+            <span>Scan <strong id="radarAngleReadout">0 deg</strong></span>
+            <span>Range <strong id="radarDistanceReadout">0 cm</strong></span>
+          </div>
+        </div>
+
+        <div class="panel telemetry" aria-label="Telemetry">
+          <dl>
+            <dt>Front distance</dt>
+            <dd id="frontDistance">0 cm</dd>
+            <dt>Radar sample</dt>
+            <dd id="radarSample">0 deg / 0 cm</dd>
+            <dt>Battery</dt>
+            <dd id="battery">0.00 V</dd>
+            <dt>Motors</dt>
+            <dd id="motors">0 / 0</dd>
+            <dt>Link</dt>
+            <dd id="link">simulated</dd>
+            <dt>Channel</dt>
+            <dd id="tlsState">secure</dd>
+          </dl>
+        </div>
+
+        <div class="panel faults" aria-label="Fault injection">
+          <div class="fault-buttons">
+            <button data-fault="NONE" class="active">None</button>
+            <button data-fault="LOSS">Loss</button>
+            <button data-fault="DELAY">Delay</button>
+            <button data-fault="SPOOF">Spoof</button>
+            <button data-fault="REPLAY">Replay</button>
+            <button data-fault="FLOOD">Flood</button>
+          </div>
+
+          <label>
+            <span class="control-row">
+              <span>Loss</span>
+              <strong id="lossValue">0%</strong>
+            </span>
+            <input id="loss" type="range" min="0" max="100" value="0">
+          </label>
+          <label>
+            <span class="control-row">
+              <span>Delay</span>
+              <strong id="delayValue">0 ms</strong>
+            </span>
+            <input id="delay" type="range" min="0" max="1000" value="0">
+          </label>
+        </div>
+
+        <div class="panel log" aria-label="Event log">
+          <ol id="events"></ol>
+        </div>
+      </section>
+    </main>
+    <script src="./app.js"></script>
+  </body>
+</html>
