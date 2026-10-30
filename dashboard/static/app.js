@@ -9,8 +9,14 @@ const state = {
   threat: 0,
   roverState: "READY",
   frontDistance: 0,
+  frontStatus: "CLEAR",
   radarAngle: 0,
   radarDistance: 0,
+  autonomyAction: "HOLD",
+  safetyNote: "Path clear",
+  criticalThreshold: 14,
+  stopThreshold: 24,
+  clearThreshold: 38,
   batteryMv: 0,
   motorLeft: 0,
   motorRight: 0,
@@ -26,7 +32,10 @@ const els = {
   threatBadge: document.querySelector("#threatBadge"),
   channel: document.querySelector("#channel"),
   frontDistance: document.querySelector("#frontDistance"),
+  frontStatus: document.querySelector("#frontStatus"),
   radarSample: document.querySelector("#radarSample"),
+  safetyAction: document.querySelector("#safetyAction"),
+  safetyNote: document.querySelector("#safetyNote"),
   radarAngleReadout: document.querySelector("#radarAngleReadout"),
   radarDistanceReadout: document.querySelector("#radarDistanceReadout"),
   battery: document.querySelector("#battery"),
@@ -150,9 +159,15 @@ async function refresh() {
     state.roverState = telemetry.state;
     state.mode = telemetry.mode === "HOLD" ? state.mode : telemetry.mode;
     state.threat = Number(telemetry.threat ?? 0);
-    state.frontDistance = telemetry.frontDistanceCm;
+    state.frontDistance = Number(telemetry.frontDistanceCm ?? 0);
+    state.frontStatus = telemetry.frontStatus ?? frontStatusFromDistance(state.frontDistance);
     state.radarAngle = telemetry.radarAngleDeg;
     state.radarDistance = telemetry.radarDistanceCm;
+    state.autonomyAction = telemetry.autonomyAction ?? "HOLD";
+    state.safetyNote = telemetry.safetyNote ?? "";
+    state.criticalThreshold = Number(telemetry.criticalThresholdCm ?? state.criticalThreshold);
+    state.stopThreshold = Number(telemetry.stopThresholdCm ?? state.stopThreshold);
+    state.clearThreshold = Number(telemetry.clearThresholdCm ?? state.clearThreshold);
     state.batteryMv = telemetry.batteryMv;
     state.sequence = telemetry.lastSequence;
     state.motorLeft = telemetry.motorLeft;
@@ -187,7 +202,12 @@ function render() {
   els.threatBadge.style.background = visual.badgeBg;
   els.threatBadge.style.color = visual.badgeText;
   els.frontDistance.textContent = `${state.frontDistance} cm`;
+  els.frontStatus.textContent = formatToken(state.frontStatus);
+  els.frontStatus.className = statusClass(state.frontStatus);
   els.radarSample.textContent = `${state.radarAngle} deg / ${state.radarDistance} cm`;
+  els.safetyAction.textContent = formatToken(state.autonomyAction);
+  els.safetyAction.className = actionClass(state.autonomyAction);
+  els.safetyNote.textContent = state.safetyNote || "Path clear";
   els.radarAngleReadout.textContent = `${state.radarAngle} deg`;
   els.radarDistanceReadout.textContent = `${state.radarDistance} cm`;
   els.battery.textContent = `${(state.batteryMv / 1000).toFixed(2)} V`;
@@ -197,6 +217,11 @@ function render() {
 
   document.body.classList.toggle("safe", state.roverState === "SAFE_MODE");
   document.body.classList.toggle("attack", state.roverState === "UNDER_ATTACK");
+  document.body.classList.toggle(
+    "front-blocked",
+    ["CRITICAL", "BLOCKED"].includes(state.frontStatus),
+  );
+  document.body.classList.toggle("front-near", state.frontStatus === "NEAR");
   document.body.classList.toggle("threat-elevated", threat >= 30 && threat < 70);
   document.body.classList.toggle("threat-critical", threat >= 70);
 
@@ -221,6 +246,39 @@ function threatLabel(value) {
     return "Elevated";
   }
   return "Nominal";
+}
+
+function frontStatusFromDistance(distance) {
+  if (!distance) {
+    return "NO_ECHO";
+  }
+  if (distance <= state.criticalThreshold) {
+    return "CRITICAL";
+  }
+  if (distance < state.stopThreshold) {
+    return "BLOCKED";
+  }
+  if (distance < state.clearThreshold) {
+    return "NEAR";
+  }
+  return "CLEAR";
+}
+
+function formatToken(value) {
+  return String(value ?? "")
+    .replaceAll("_", " ")
+    .toLowerCase()
+    .replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+}
+
+function statusClass(status) {
+  const normalized = String(status ?? "").toLowerCase();
+  return `status-value status-${normalized.replaceAll("_", "-")}`;
+}
+
+function actionClass(action) {
+  const normalized = String(action ?? "").toLowerCase();
+  return `status-value action-${normalized.replaceAll("_", "-")}`;
 }
 
 function threatVisual(value) {
@@ -285,6 +343,7 @@ function drawRadar() {
   const height = canvas.height / dpr;
   const originX = width / 2;
   const originY = height - 18;
+  const maxRangeCm = 180;
   const radius = Math.min(width * 0.47, height * 0.9);
 
   ctx.clearRect(0, 0, width, height);
@@ -303,10 +362,10 @@ function drawRadar() {
 
     ctx.fillStyle = "#6f8880";
     ctx.font = "11px system-ui";
-    ctx.fillText(`${Math.round(ring * 160)} cm`, originX + 8, originY - radius * ring - 5);
+    ctx.fillText(`${Math.round(ring * maxRangeCm)} cm`, originX + 8, originY - radius * ring - 5);
   }
 
-  for (let angle = -75; angle <= 75; angle += 25) {
+  for (let angle = -90; angle <= 90; angle += 30) {
     const rad = ((angle - 90) * Math.PI) / 180;
     ctx.beginPath();
     ctx.moveTo(originX, originY);
@@ -322,8 +381,9 @@ function drawRadar() {
     originY + Math.sin(beam) * radius,
   );
   beamGradient.addColorStop(0, "rgba(255,255,255,0.1)");
-  beamGradient.addColorStop(1, state.threat >= 70 ? "#ff5a5f" : "#55d688");
-  ctx.strokeStyle = state.threat >= 70 ? "#ff5a5f" : "#55d688";
+  const beamColor = radarBeamColor();
+  beamGradient.addColorStop(1, beamColor);
+  ctx.strokeStyle = beamColor;
   ctx.lineWidth = 3;
   ctx.strokeStyle = beamGradient;
   ctx.beginPath();
@@ -331,7 +391,7 @@ function drawRadar() {
   ctx.lineTo(originX + Math.cos(beam) * radius, originY + Math.sin(beam) * radius);
   ctx.stroke();
 
-  const targetRadius = radius * Math.min(1, state.radarDistance / 160);
+  const targetRadius = radius * Math.min(1, state.radarDistance / maxRangeCm);
   ctx.shadowColor = "#f2c94c";
   ctx.shadowBlur = 12;
   ctx.fillStyle = "#f2c94c";
@@ -350,6 +410,17 @@ function drawRadar() {
   ctx.font = "12px system-ui";
   ctx.fillText(`${state.radarAngle} deg`, 14, 22);
   ctx.fillText(`${state.radarDistance} cm`, 14, 40);
+  ctx.fillText(formatToken(state.frontStatus), 14, 58);
+}
+
+function radarBeamColor() {
+  if (["CRITICAL", "BLOCKED"].includes(state.frontStatus) || state.threat >= 70) {
+    return "#ff5d66";
+  }
+  if (state.frontStatus === "NEAR" || state.threat >= 30) {
+    return "#f1c84b";
+  }
+  return "#55d688";
 }
 
 setInterval(refresh, 300);

@@ -21,6 +21,9 @@ use std::{
 const HTTP_ADDRESS: &str = "127.0.0.1:8787";
 const HTTPS_ADDRESS: &str = "127.0.0.1:8443";
 const MAX_EVENTS: usize = 80;
+const DASH_CRITICAL_THRESHOLD_CM: u16 = 14;
+const DASH_STOP_THRESHOLD_CM: u16 = 24;
+const DASH_CLEAR_THRESHOLD_CM: u16 = 38;
 
 fn main() -> io::Result<()> {
     let options = ServerOptions::parse(env::args().skip(1))?;
@@ -674,6 +677,9 @@ impl AppModel {
     fn telemetry_json(&self) -> String {
         let telemetry = self.controller.telemetry();
         let motors = self.controller.motors();
+        let front_status = front_status_name(telemetry.front_distance_cm);
+        let autonomy_action = autonomy_action_name(telemetry, motors);
+        let safety_note = safety_note(front_status, autonomy_action);
         format!(
             concat!(
                 "{{",
@@ -681,12 +687,18 @@ impl AppModel {
                 "\"mode\":\"{}\",",
                 "\"threat\":{},",
                 "\"frontDistanceCm\":{},",
+                "\"frontStatus\":\"{}\",",
                 "\"radarAngleDeg\":{},",
                 "\"radarDistanceCm\":{},",
                 "\"batteryMv\":{},",
                 "\"lastSequence\":{},",
                 "\"motorLeft\":{},",
                 "\"motorRight\":{},",
+                "\"autonomyAction\":\"{}\",",
+                "\"safetyNote\":\"{}\",",
+                "\"criticalThresholdCm\":{},",
+                "\"stopThresholdCm\":{},",
+                "\"clearThresholdCm\":{},",
                 "\"fault\":\"{}\",",
                 "\"faultEnabled\":{},",
                 "\"lossPercent\":{},",
@@ -698,12 +710,18 @@ impl AppModel {
             mode_name(telemetry.mode),
             telemetry.threat_score,
             telemetry.front_distance_cm,
+            front_status,
             telemetry.radar_angle_deg,
             telemetry.radar_distance_cm,
             telemetry.battery_mv,
             telemetry.last_sequence,
             motors.left,
             motors.right,
+            autonomy_action,
+            safety_note,
+            DASH_CRITICAL_THRESHOLD_CM,
+            DASH_STOP_THRESHOLD_CM,
+            DASH_CLEAR_THRESHOLD_CM,
             fault_name(self.fault.mode),
             self.fault.enabled,
             self.fault.loss_percent,
@@ -861,6 +879,58 @@ fn fault_name(mode: FaultMode) -> &'static str {
         FaultMode::Spoof => "SPOOF",
         FaultMode::Replay => "REPLAY",
         FaultMode::Flood => "FLOOD",
+    }
+}
+
+fn front_status_name(distance_cm: u16) -> &'static str {
+    if distance_cm == 0 {
+        "NO_ECHO"
+    } else if distance_cm <= DASH_CRITICAL_THRESHOLD_CM {
+        "CRITICAL"
+    } else if distance_cm < DASH_STOP_THRESHOLD_CM {
+        "BLOCKED"
+    } else if distance_cm < DASH_CLEAR_THRESHOLD_CM {
+        "NEAR"
+    } else {
+        "CLEAR"
+    }
+}
+
+fn autonomy_action_name(telemetry: Telemetry, motors: MotorOutput) -> &'static str {
+    match telemetry.state {
+        RoverState::SafeMode => "SAFE_STOP",
+        RoverState::UnderAttack => "LIMITED",
+        RoverState::Recovery => "RECOVERY",
+        _ => {
+            let status = front_status_name(telemetry.front_distance_cm);
+            if matches!(status, "CRITICAL" | "BLOCKED") && (motors.left > 0 || motors.right > 0) {
+                "FORWARD_BLOCKED"
+            } else if motors.left < 0 && motors.right < 0 {
+                "BACKOFF"
+            } else if motors.left > 0 && motors.right > 0 {
+                "GUARDED_FORWARD"
+            } else if motors.left != motors.right {
+                "TURN"
+            } else if telemetry.mode == Mode::Patrol {
+                "WATCHING"
+            } else {
+                "HOLD"
+            }
+        }
+    }
+}
+
+fn safety_note(front_status: &str, action: &str) -> &'static str {
+    match (front_status, action) {
+        ("CRITICAL", _) => "Stop forward motion; reverse before scanning",
+        ("BLOCKED", _) => "Obstacle inside stop zone",
+        ("NEAR", "GUARDED_FORWARD") => "Forward speed limited by local guard",
+        ("NO_ECHO", _) => "Front sensor has no echo",
+        (_, "SAFE_STOP") => "Rover is in safe mode",
+        (_, "LIMITED") => "Communication anomaly limiting motion",
+        (_, "BACKOFF") => "Creating clearance before scan",
+        (_, "TURN") => "Turning after scan decision",
+        _ => "Path clear",
     }
 }
 
