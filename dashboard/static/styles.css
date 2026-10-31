@@ -213,6 +213,16 @@ body.attack .controls {
   border-color: rgba(241, 200, 75, 0.72);
 }
 
+body.front-blocked .telemetry,
+body.front-blocked .radar {
+  border-color: rgba(255, 93, 102, 0.72);
+}
+
+body.front-near .telemetry,
+body.front-near .radar {
+  border-color: rgba(241, 200, 75, 0.72);
+}
+
 .workspace {
   min-height: 0;
   display: grid;
@@ -411,6 +421,41 @@ dd {
   white-space: nowrap;
   padding: 12px 0;
   border-bottom: 1px solid rgba(52, 66, 70, 0.55);
+}
+
+#safetyNote {
+  max-width: 170px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.25;
+  white-space: normal;
+}
+
+.status-value {
+  display: inline-flex;
+  justify-content: flex-end;
+  color: var(--text);
+}
+
+.status-clear,
+.action-guarded-forward,
+.action-watching {
+  color: var(--accent);
+}
+
+.status-near,
+.action-limited,
+.action-turn,
+.action-backoff {
+  color: var(--warn);
+}
+
+.status-critical,
+.status-blocked,
+.status-no-echo,
+.action-safe-stop,
+.action-forward-blocked {
+  color: var(--danger);
 }
 
 .fault-buttons {
