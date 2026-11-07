@@ -1,6 +1,6 @@
 use rover_core::{
-    decode_command_packet, LinkPolicy, MotorOutput, PacketError, RoverController, Telemetry,
-    PACKET_LEN,
+    decode_command_packet, CommandPacket, LinkPolicy, MotorOutput, PacketError, RoverController,
+    Telemetry, PACKET_LEN,
 };
 
 pub struct RoverFirmware {
@@ -90,4 +90,8 @@ where
     peripherals.show_telemetry(telemetry);
     peripherals.set_alert_outputs(telemetry);
     peripherals.send_telemetry(telemetry);
+}
+
+pub fn _example_safe_stop_packet(sequence: u32, tick_ms: u32) -> CommandPacket {
+    CommandPacket::safe_stop(sequence, tick_ms)
 }
