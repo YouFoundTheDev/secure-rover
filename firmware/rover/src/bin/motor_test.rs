@@ -1,23 +1,17 @@
 #![no_std]
 #![no_main]
 
+#[path = "../rp2350_boot.rs"]
+mod rp2350_boot;
+
 use defmt::info;
 use embassy_executor::Spawner;
 use embassy_rp::{
-    block::{item_image_type_exe, item_vector_table, Architecture, Block, Security},
     gpio::{Level, Output},
     pwm::{Config as PwmConfig, Pwm, SetDutyCycle},
 };
 use embassy_time::{Duration, Timer};
 use {defmt_rtt as _, panic_probe as _};
-
-#[link_section = ".start_block"]
-#[used]
-static IMAGE_DEF: Block<3> = Block::new([
-    item_image_type_exe(Security::Secure, Architecture::Arm),
-    item_vector_table(0x1000_0100)[0],
-    item_vector_table(0x1000_0100)[1],
-]);
 
 struct MotorChannel {
     in1: Output<'static>,
@@ -28,12 +22,24 @@ struct MotorChannel {
 
 impl MotorChannel {
     fn forward(&mut self, duty: u16) {
-        self.set_direction(true);
+        if self.inverted {
+            self.in1.set_low();
+            self.in2.set_high();
+        } else {
+            self.in1.set_high();
+            self.in2.set_low();
+        }
         let _ = self.pwm.set_duty_cycle(duty);
     }
 
     fn reverse(&mut self, duty: u16) {
-        self.set_direction(false);
+        if self.inverted {
+            self.in1.set_high();
+            self.in2.set_low();
+        } else {
+            self.in1.set_low();
+            self.in2.set_high();
+        }
         let _ = self.pwm.set_duty_cycle(duty);
     }
 
@@ -42,26 +48,14 @@ impl MotorChannel {
         self.in2.set_low();
         let _ = self.pwm.set_duty_cycle(0);
     }
-
-    fn set_direction(&mut self, forward: bool) {
-        let normal_forward = if self.inverted { !forward } else { forward };
-
-        if normal_forward {
-            self.in1.set_high();
-            self.in2.set_low();
-        } else {
-            self.in1.set_low();
-            self.in2.set_high();
-        }
-    }
 }
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
 
-    info!("motor bench test");
-    info!("single-channel sweep");
+    info!("motor_test boot");
+    info!("test each motor one by one");
 
     let mut stby = Output::new(p.PIN_11, Level::Low);
 
@@ -72,14 +66,14 @@ async fn main(_spawner: Spawner) {
         inverted: true,
     };
 
-    let mut left_rear = MotorChannel {
+    let mut right_front = MotorChannel {
         in1: Output::new(p.PIN_15, Level::Low),
         in2: Output::new(p.PIN_16, Level::Low),
         pwm: Pwm::new_output_b(p.PWM_SLICE0, p.PIN_17, pwm_motor_config()),
         inverted: true,
     };
 
-    let mut right_front = MotorChannel {
+    let mut left_rear = MotorChannel {
         in1: Output::new(p.PIN_18, Level::Low),
         in2: Output::new(p.PIN_19, Level::Low),
         pwm: Pwm::new_output_a(p.PWM_SLICE2, p.PIN_20, pwm_motor_config()),
