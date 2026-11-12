@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 mod app;
+mod rp2350_boot;
 
 use app::StationFirmware;
 use core::{cell::Cell, fmt::Write};
@@ -223,7 +224,7 @@ async fn dashboard_task(
         let _ = dashboard_command.lock(|shared| shared.get());
         let _ = fault_config.lock(|shared| shared.get());
         let _ = telemetry_state.lock(|shared| shared.get());
-        // Dashboard serving stays local until CYW43 networking is validated.
+        // TODO: replace this stub with CYW43 + embassy-net dashboard serving.
         Timer::after_millis(50).await;
     }
 }
@@ -249,11 +250,11 @@ async fn oled_task(
 
 async fn send_packet_to_rover(packet: [u8; PACKET_LEN]) {
     let _ = packet;
-    // Packet transport is pending the Unit B radio bring-up.
+    // TODO: hook to CYW43/embassy-net UDP send to Unit A.
 }
 
 async fn receive_rover_telemetry() -> Option<Telemetry> {
-    // Telemetry transport is pending the Unit B radio bring-up.
+    // TODO: hook to CYW43/embassy-net UDP receive from Unit A.
     None
 }
 
