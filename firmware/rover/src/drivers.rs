@@ -108,6 +108,14 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MotorId {
+    LeftFront,
+    LeftRear,
+    RightFront,
+    RightRear,
+}
+
 pub struct RoverDrive<Stby, Lf, Rf, Lr, Rr> {
     stby: Stby,
     left_front: Lf,
@@ -156,6 +164,55 @@ where
         self.left_rear.set_speed(0);
         self.right_front.set_speed(0);
         self.right_rear.set_speed(0);
+    }
+
+    pub fn stop_all(&mut self) {
+        self.stop();
+        self.stby.set_high();
+    }
+
+    pub fn forward_all(&mut self, speed: i16) {
+        self.apply(MotorOutput {
+            left: speed,
+            right: speed,
+        });
+    }
+
+    pub fn reverse_all(&mut self, speed: i16) {
+        let speed = -speed.abs();
+        self.apply(MotorOutput {
+            left: speed,
+            right: speed,
+        });
+    }
+
+    pub fn turn_left_in_place(&mut self, speed: i16) {
+        let speed = speed.abs();
+        self.apply(MotorOutput {
+            left: -speed,
+            right: speed,
+        });
+    }
+
+    pub fn turn_right_in_place(&mut self, speed: i16) {
+        let speed = speed.abs();
+        self.apply(MotorOutput {
+            left: speed,
+            right: -speed,
+        });
+    }
+
+    pub fn run_single_forward(&mut self, motor: MotorId, speed: i16) {
+        self.enable();
+        self.stop();
+
+        let speed = speed.abs();
+        match motor {
+            MotorId::LeftFront => self.left_front.set_speed(speed),
+            MotorId::LeftRear => self.left_rear.set_speed(speed),
+            MotorId::RightFront => self.right_front.set_speed(speed),
+            MotorId::RightRear => self.right_rear.set_speed(speed),
+        }
     }
 }
 

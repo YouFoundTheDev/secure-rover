@@ -1609,6 +1609,7 @@ dependencies = [
  "defmt",
  "defmt-rtt",
  "display-interface",
+ "display-interface-i2c",
  "embassy-executor",
  "embassy-net",
  "embassy-rp",

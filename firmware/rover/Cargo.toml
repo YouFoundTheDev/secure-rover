@@ -23,6 +23,7 @@ postcard = "1"
 ssd1306 = { version = "0.10", features = ["async"] }
 embedded-graphics = "0.8"
 display-interface = "0.5"
+display-interface-i2c = "0.5"
 smart-leds = "0.4"
 ws2812-pio = { version = "0.9", optional = true }
 defmt = "1"
