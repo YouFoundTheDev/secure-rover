@@ -23,7 +23,7 @@ use embassy_sync::{
 };
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use embedded_graphics::{
-    mono_font::{ascii::FONT_6X10, MonoTextStyleBuilder},
+    mono_font::{ascii::FONT_5X8, MonoTextStyleBuilder},
     pixelcolor::BinaryColor,
     prelude::*,
     text::{Baseline, Text},
@@ -73,8 +73,7 @@ async fn main(spawner: Spawner) {
     let btn_mode = Input::new(p.PIN_12, Pull::Up);
     let btn_enable = Input::new(p.PIN_13, Pull::Up);
 
-    spawner
-        .spawn(station_packet_task(dashboard_command, fault_config, tx_packet).unwrap());
+    spawner.spawn(station_packet_task(dashboard_command, fault_config, tx_packet).unwrap());
     spawner.spawn(
         controls_task(
             adc,
@@ -239,6 +238,8 @@ async fn oled_task(
     let mut display = Ssd1306Async::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
         .into_buffered_graphics_mode();
     let _ = display.init().await;
+    let _ = render_station_boot(&mut display).await;
+    Timer::after_millis(700).await;
 
     loop {
         let telemetry = telemetry_state.lock(|shared| shared.get());
@@ -271,35 +272,84 @@ where
     DI: display_interface::AsyncWriteOnlyDataCommand,
 {
     let style = MonoTextStyleBuilder::new()
-        .font(&FONT_6X10)
+        .font(&FONT_5X8)
         .text_color(BinaryColor::On)
         .build();
     let mut line: String<32> = String::new();
 
     display.clear_buffer();
 
-    let _ = write!(line, "STATION {:?}", fault.mode);
+    let _ = write!(line, "SECURE STATION");
     Text::with_baseline(&line, Point::new(0, 0), style, Baseline::Top)
         .draw(display)
         .map_err(|_| ())?;
 
     line.clear();
-    let _ = write!(line, "LOSS {:03}%", fault.loss_percent);
-    Text::with_baseline(&line, Point::new(0, 13), style, Baseline::Top)
+    let _ = write!(line, "FAULT {:?}", fault.mode);
+    Text::with_baseline(&line, Point::new(0, 11), style, Baseline::Top)
         .draw(display)
         .map_err(|_| ())?;
 
     line.clear();
-    let _ = write!(line, "DELAY {:04}ms", fault.delay_ms);
-    Text::with_baseline(&line, Point::new(0, 26), style, Baseline::Top)
+    let _ = write!(
+        line,
+        "LOSS {:03}% DLY {:04}",
+        fault.loss_percent, fault.delay_ms
+    );
+    Text::with_baseline(&line, Point::new(0, 22), style, Baseline::Top)
         .draw(display)
         .map_err(|_| ())?;
 
     line.clear();
     let _ = write!(line, "ROVER {:?}", telemetry.state);
-    Text::with_baseline(&line, Point::new(0, 39), style, Baseline::Top)
+    Text::with_baseline(&line, Point::new(0, 33), style, Baseline::Top)
         .draw(display)
         .map_err(|_| ())?;
+
+    line.clear();
+    let _ = write!(line, "THREAT {:03}", telemetry.threat_score);
+    Text::with_baseline(&line, Point::new(0, 44), style, Baseline::Top)
+        .draw(display)
+        .map_err(|_| ())?;
+
+    line.clear();
+    let _ = write!(line, "SEQ {}", telemetry.last_sequence);
+    Text::with_baseline(&line, Point::new(0, 55), style, Baseline::Top)
+        .draw(display)
+        .map_err(|_| ())?;
+
+    display.flush().await.map_err(|_| ())
+}
+
+async fn render_station_boot<DI>(
+    display: &mut Ssd1306Async<
+        DI,
+        DisplaySize128x64,
+        mode::BufferedGraphicsModeAsync<DisplaySize128x64>,
+    >,
+) -> Result<(), ()>
+where
+    DI: display_interface::AsyncWriteOnlyDataCommand,
+{
+    let style = MonoTextStyleBuilder::new()
+        .font(&FONT_5X8)
+        .text_color(BinaryColor::On)
+        .build();
+
+    display.clear_buffer();
+
+    for (text, y) in [
+        ("SECURE STATION", 0),
+        ("OLED READY", 11),
+        ("GP2 SDA", 22),
+        ("GP3 SCL", 33),
+        ("FAULT HUB", 44),
+        ("BOOT OK", 55),
+    ] {
+        Text::with_baseline(text, Point::new(0, y), style, Baseline::Top)
+            .draw(display)
+            .map_err(|_| ())?;
+    }
 
     display.flush().await.map_err(|_| ())
 }

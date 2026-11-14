@@ -3,54 +3,50 @@
 #![allow(dead_code)]
 
 mod app;
+mod buzzer;
+mod display;
 mod drivers;
+mod leds;
+mod local_config;
+mod local_nav;
 mod rp2350_boot;
+mod servo;
+mod ultrasonic;
 
-use app::RoverFirmware;
-use core::{cell::Cell, fmt::Write};
+use buzzer::Buzzer;
 use defmt::info;
-use drivers::{DigitalOutput, PwmOutput, RoverDrive, Tb6612Motor};
+use display::{OledDisplay, OledI2c, RuntimeView};
+use drivers::{DigitalOutput, MotorId, PwmOutput, RoverDrive, Tb6612Motor};
 use embassy_executor::Spawner;
 use embassy_rp::{
     bind_interrupts,
     gpio::{Input, Level, Output, Pull},
     i2c::{self, I2c},
-    peripherals::{I2C1, PIO0, USB},
+    peripherals::{DMA_CH0, I2C1, PIO0},
+    pio::Pio,
+    pio_programs::ws2812::{PioWs2812, PioWs2812Program},
     pwm::{Config as PwmConfig, Pwm, SetDutyCycle},
 };
-use embassy_sync::{
-    blocking_mutex::{raw::CriticalSectionRawMutex, Mutex},
-    signal::Signal,
+use embassy_time::{Duration, Instant, Timer};
+use leds::{ActionLight, LedController};
+use local_config::*;
+use local_nav::{
+    choose_direction, clearance_label, empty_scan_samples, turn_duration_ms, DirectionDecision,
+    ScanSample,
 };
-use embassy_time::{Duration, Instant, Ticker, Timer};
-use embedded_graphics::{
-    mono_font::{ascii::FONT_5X8, MonoTextStyleBuilder},
-    pixelcolor::BinaryColor,
-    prelude::*,
-    text::{Baseline, Text},
-};
-use heapless::String;
-use rover_core::{MotorOutput, Telemetry, PACKET_LEN};
-use ssd1306::{mode, prelude::*, I2CDisplayInterface, Ssd1306Async};
-use static_cell::StaticCell;
+use rover_core::{MotorOutput, RoverState};
+use servo::RadarServo;
+use ultrasonic::HcSr04;
 use {defmt_rtt as _, panic_probe as _};
 
-type PacketSignal = Signal<CriticalSectionRawMutex, [u8; PACKET_LEN]>;
-type MotorSignal = Signal<CriticalSectionRawMutex, MotorOutput>;
-type SharedTelemetry = Mutex<CriticalSectionRawMutex, Cell<Telemetry>>;
-type SharedSensors = Mutex<CriticalSectionRawMutex, Cell<SensorSnapshot>>;
+type Motor = Tb6612Motor<GpioOut, GpioOut, MotorPwm>;
+type Drive = RoverDrive<GpioOut, Motor, Motor, Motor, Motor>;
 
-static RX_PACKET: StaticCell<PacketSignal> = StaticCell::new();
-static MOTORS: StaticCell<MotorSignal> = StaticCell::new();
-static TELEMETRY: StaticCell<SharedTelemetry> = StaticCell::new();
-static SENSORS: StaticCell<SharedSensors> = StaticCell::new();
-
-#[derive(Clone, Copy, Default)]
-struct SensorSnapshot {
-    front_distance_cm: u16,
-    radar_distance_cm: u16,
-    battery_mv: u16,
-}
+bind_interrupts!(struct Irqs {
+    I2C1_IRQ => i2c::InterruptHandler<I2C1>;
+    PIO0_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO0>;
+    DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>;
+});
 
 struct GpioOut(Output<'static>);
 
@@ -76,32 +72,31 @@ impl PwmOutput for MotorPwm {
     }
 }
 
-bind_interrupts!(struct Irqs {
-    I2C1_IRQ => i2c::InterruptHandler<I2C1>;
-    USBCTRL_IRQ => embassy_rp::usb::InterruptHandler<USB>;
-    PIO0_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO0>;
-});
-
 #[embassy_executor::main]
-async fn main(spawner: Spawner) {
+async fn main(_spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
-    info!("Unit A rover firmware boot");
+    info!("Unit A rover local demo firmware boot");
 
-    let rx_packet = RX_PACKET.init(Signal::new());
-    let motors = MOTORS.init(Signal::new());
-    let telemetry = TELEMETRY.init(Mutex::new(Cell::new(Telemetry::default())));
-    let sensors = SENSORS.init(Mutex::new(Cell::new(SensorSnapshot::default())));
+    let i2c: OledI2c = I2c::new_async(p.I2C1, p.PIN_3, p.PIN_2, Irqs, Default::default());
+    let display = display::init(i2c).await;
 
-    let i2c = I2c::new_async(p.I2C1, p.PIN_3, p.PIN_2, Irqs, Default::default());
-    let servo_pwm = Pwm::new_output_a(p.PWM_SLICE4, p.PIN_8, pwm_50hz_config());
+    let front_sensor = HcSr04::new(
+        "front",
+        Output::new(p.PIN_4, Level::Low),
+        Input::new(p.PIN_5, Pull::Down),
+    );
+    let radar_sensor = HcSr04::new(
+        "radar",
+        Output::new(p.PIN_6, Level::Low),
+        Input::new(p.PIN_7, Pull::Down),
+    );
+    let servo = RadarServo::new(Pwm::new_output_a(
+        p.PWM_SLICE4,
+        p.PIN_8,
+        servo::servo_pwm_config(),
+    ));
+    let buzzer = Buzzer::new(Output::new(p.PIN_10, Level::Low));
 
-    let front_trig = Output::new(p.PIN_4, Level::Low);
-    let front_echo = Input::new(p.PIN_5, Pull::Down);
-    let radar_trig = Output::new(p.PIN_6, Level::Low);
-    let radar_echo = Input::new(p.PIN_7, Pull::Down);
-    let buzzer = Output::new(p.PIN_10, Level::Low);
-
-    let stby = GpioOut(Output::new(p.PIN_11, Level::Low));
     let left_front = Tb6612Motor::new_inverted(
         GpioOut(Output::new(p.PIN_12, Level::Low)),
         GpioOut(Output::new(p.PIN_13, Level::Low)),
@@ -138,255 +133,794 @@ async fn main(spawner: Spawner) {
             pwm_motor_config(),
         )),
     );
-    let mut drive = RoverDrive::new(stby, left_front, right_front, left_rear, right_rear);
+    let mut drive = RoverDrive::new(
+        GpioOut(Output::new(p.PIN_11, Level::Low)),
+        left_front,
+        right_front,
+        left_rear,
+        right_rear,
+    );
     drive.disable();
 
-    spawner.spawn(rover_control_task(rx_packet, telemetry, sensors, motors).unwrap());
-    spawner.spawn(sensor_task(front_trig, front_echo, radar_trig, radar_echo, sensors).unwrap());
-    spawner.spawn(oled_task(i2c, telemetry).unwrap());
-    spawner.spawn(alert_task(buzzer, telemetry).unwrap());
-    spawner.spawn(servo_task(servo_pwm, telemetry).unwrap());
-    spawner.spawn(rover_link_task(rx_packet, telemetry).unwrap());
+    let mut pio = Pio::new(p.PIO0, Irqs);
+    let led_program = PioWs2812Program::new(&mut pio.common);
+    let led_driver: PioWs2812<'static, PIO0, 0, LED_COUNT, embassy_rp::pio_programs::ws2812::Grb> =
+        PioWs2812::new(
+            &mut pio.common,
+            pio.sm0,
+            p.DMA_CH0,
+            Irqs,
+            p.PIN_9,
+            &led_program,
+        );
+    let leds = LedController::new(led_driver);
 
-    loop {
-        let output = motors.wait().await;
-        if output == MotorOutput::STOP {
-            drive.stop();
-        } else {
-            drive.apply(output);
-        }
-    }
+    let mut rover = LocalRover {
+        display,
+        drive,
+        front_sensor,
+        radar_sensor,
+        servo,
+        leds,
+        buzzer,
+        state: RoverState::Boot,
+        last_front_distance: None,
+        last_radar_angle: 0,
+        last_radar_distance: None,
+        chosen_turn_angle: 0,
+        invalid_front_cycles: 0,
+        critical_hits: 0,
+        invalid_scan_cycles: 0,
+        avoidance_failures: 0,
+        led_frame: 0,
+        last_ready_beep_ms: 0,
+        last_warning_beep_ms: 0,
+        last_safe_beep_ms: 0,
+        patrol_scan_frame: 0,
+        blocked_angle: None,
+        blocked_until_ms: 0,
+        left_blocked_until_ms: 0,
+        right_blocked_until_ms: 0,
+        commit_until_ms: 0,
+        prefer_left_on_tie: true,
+    };
+
+    rover.run().await;
 }
 
-#[embassy_executor::task]
-async fn rover_control_task(
-    rx_packet: &'static PacketSignal,
-    telemetry_state: &'static SharedTelemetry,
-    sensor_state: &'static SharedSensors,
-    motor_signal: &'static MotorSignal,
-) {
-    let mut app = RoverFirmware::new();
-    let mut ticker = Ticker::every(Duration::from_millis(50));
-
-    loop {
-        if let Some(packet) = rx_packet.try_take() {
-            app.receive_command_bytes(&packet, now_ms());
-        }
-
-        let sensors = sensor_state.lock(|snapshot| snapshot.get());
-        if sensors.front_distance_cm != 0 {
-            app.update_front_ultrasonic(sensors.front_distance_cm);
-        }
-        if sensors.radar_distance_cm != 0 {
-            app.update_radar_ultrasonic(sensors.radar_distance_cm);
-        }
-        if sensors.battery_mv != 0 {
-            app.update_battery(sensors.battery_mv);
-        }
-
-        let motors = app.tick(now_ms());
-        let telemetry = app.telemetry();
-        telemetry_state.lock(|shared| shared.set(telemetry));
-        motor_signal.signal(motors);
-        ticker.next().await;
-    }
+struct LocalRover {
+    display: OledDisplay,
+    drive: Drive,
+    front_sensor: HcSr04,
+    radar_sensor: HcSr04,
+    servo: RadarServo,
+    leds: LedController,
+    buzzer: Buzzer,
+    state: RoverState,
+    last_front_distance: Option<u16>,
+    last_radar_angle: i16,
+    last_radar_distance: Option<u16>,
+    chosen_turn_angle: i16,
+    invalid_front_cycles: u8,
+    critical_hits: u8,
+    invalid_scan_cycles: u8,
+    avoidance_failures: u8,
+    led_frame: u32,
+    last_ready_beep_ms: u32,
+    last_warning_beep_ms: u32,
+    last_safe_beep_ms: u32,
+    patrol_scan_frame: u8,
+    blocked_angle: Option<i16>,
+    blocked_until_ms: u32,
+    left_blocked_until_ms: u32,
+    right_blocked_until_ms: u32,
+    commit_until_ms: u32,
+    prefer_left_on_tie: bool,
 }
 
-#[embassy_executor::task]
-async fn sensor_task(
-    mut front_trig: Output<'static>,
-    front_echo: Input<'static>,
-    mut radar_trig: Output<'static>,
-    radar_echo: Input<'static>,
-    sensor_state: &'static SharedSensors,
-) {
-    let mut ticker = Ticker::every(Duration::from_millis(80));
-    let mut sensors = SensorSnapshot::default();
-    let mut front_invalid_count = 0u8;
+enum ScanOutcome {
+    Decision(DirectionDecision),
+    NoPath,
+    Unusable,
+}
 
-    loop {
-        if let Some(front_cm) = sample_hcsr04_min_cm(&mut front_trig, &front_echo, 2).await {
-            sensors.front_distance_cm = front_cm;
-            front_invalid_count = 0;
+impl LocalRover {
+    async fn run(&mut self) -> ! {
+        loop {
+            match self.state {
+                RoverState::Boot => self.boot_sequence().await,
+                RoverState::Ready => self.ready_step().await,
+                RoverState::Manual => self.manual_step().await,
+                RoverState::Patrol => self.patrol_step().await,
+                RoverState::UnderAttack => self.under_attack_step().await,
+                RoverState::SafeMode => self.safe_step().await,
+                RoverState::Recovery => self.recovery_step().await,
+            }
+        }
+    }
+
+    async fn boot_sequence(&mut self) {
+        self.drive.enable();
+        self.drive.stop_all();
+        self.servo.center();
+
+        for step in 0..BOOT_ANIMATION_STEPS {
+            self.render_leds(ActionLight::Boot).await;
+            let (motors_status, sensors_status, ui_status, footer) = match step {
+                0..=2 => ("INIT", "INIT", "INIT", "POWER"),
+                3..=5 => ("READY", "INIT", "INIT", "MOTORS"),
+                6..=7 => ("READY", "READY", "INIT", "SENSORS"),
+                _ => ("READY", "READY", "READY", "READY"),
+            };
+
+            let _ = display::render_boot(
+                &mut self.display,
+                "BOOT",
+                motors_status,
+                sensors_status,
+                ui_status,
+                footer,
+            )
+            .await;
+            Timer::after(Duration::from_millis(BOOT_ANIMATION_MS)).await;
+        }
+
+        self.buzzer.boot_chirp().await;
+        self.motor_self_test().await;
+        self.servo.center();
+        self.state = RoverState::Ready;
+    }
+
+    async fn motor_self_test(&mut self) {
+        let steps = [
+            ("LF FWD", MotorId::LeftFront),
+            ("LR FWD", MotorId::LeftRear),
+            ("RF FWD", MotorId::RightFront),
+            ("RR FWD", MotorId::RightRear),
+        ];
+
+        for (label, motor) in steps {
+            self.render_leds(ActionLight::Boot).await;
+            let _ = display::render_boot(&mut self.display, "TEST", "RUN", "READY", "READY", label)
+                .await;
+            self.drive.run_single_forward(motor, SELF_TEST_SINGLE_DUTY);
+            Timer::after(Duration::from_millis(SELF_TEST_SINGLE_MS)).await;
+            self.drive.stop_all();
+            Timer::after(Duration::from_millis(SELF_TEST_PAUSE_MS)).await;
+        }
+
+        let _ =
+            display::render_boot(&mut self.display, "TEST", "ALL", "READY", "READY", "FWD").await;
+        self.drive.forward_all(SELF_TEST_DRIVE_DUTY);
+        Timer::after(Duration::from_millis(SELF_TEST_DRIVE_MS)).await;
+        self.drive.stop_all();
+        Timer::after(Duration::from_millis(SELF_TEST_PAUSE_MS)).await;
+
+        let _ =
+            display::render_boot(&mut self.display, "TEST", "ALL", "READY", "READY", "REV").await;
+        self.drive.reverse_all(SELF_TEST_DRIVE_DUTY);
+        Timer::after(Duration::from_millis(SELF_TEST_DRIVE_MS)).await;
+        self.drive.stop_all();
+        Timer::after(Duration::from_millis(SELF_TEST_PAUSE_MS)).await;
+    }
+
+    async fn ready_step(&mut self) {
+        self.drive.stop_all();
+        self.render_leds(ActionLight::Ready).await;
+        self.render_runtime("READY", "CLEAR").await;
+        self.ready_audio().await;
+        Timer::after(Duration::from_millis(READY_PAUSE_MS)).await;
+        self.state = RoverState::Patrol;
+    }
+
+    async fn manual_step(&mut self) {
+        self.drive.stop_all();
+        self.render_runtime("MANUAL", "LOCAL HOLD").await;
+        Timer::after(Duration::from_millis(250)).await;
+        self.state = RoverState::Ready;
+    }
+
+    async fn patrol_step(&mut self) {
+        self.render_leds(ActionLight::Patrol).await;
+        self.last_front_distance = self.front_sensor.read_min_of(FRONT_RETRY_COUNT).await;
+
+        let Some(front_cm) = self.last_front_distance else {
+            self.invalid_front_cycles = self.invalid_front_cycles.saturating_add(1);
+            self.render_runtime("PATROL", "NO ECHO").await;
+            if self.drive_forward_guarded(true).await {
+                Timer::after(Duration::from_millis(PATROL_PAUSE_MS)).await;
+            } else {
+                self.drive.stop_all();
+                self.obstacle_audio().await;
+                self.scan_and_choose().await;
+            }
+            return;
+        };
+
+        self.invalid_front_cycles = 0;
+
+        if front_cm <= CRITICAL_THRESHOLD_CM {
+            self.critical_hits = self.critical_hits.saturating_add(1);
+            if self.critical_hits >= SAFE_CRITICAL_HITS {
+                self.drive.stop_all();
+                self.critical_audio().await;
+                self.state = RoverState::SafeMode;
+                return;
+            }
         } else {
-            front_invalid_count = front_invalid_count.saturating_add(1);
-            if front_invalid_count >= 3 {
-                sensors.front_distance_cm = 1;
+            self.critical_hits = 0;
+        }
+
+        if front_cm < STOP_THRESHOLD_CM {
+            self.drive.stop_all();
+            self.note_blocked_direction(0);
+            self.render_runtime("SCAN", "CLOSE").await;
+            self.obstacle_audio().await;
+            if front_cm <= CRITICAL_THRESHOLD_CM && !self.back_off_from_front(front_cm).await {
+                self.state = RoverState::SafeMode;
+                return;
+            }
+            self.scan_and_choose().await;
+            return;
+        }
+
+        let in_commit = now_ms() < self.commit_until_ms;
+        if front_cm >= CAUTION_THRESHOLD_CM || in_commit {
+            let cautious = front_cm < CLEAR_THRESHOLD_CM || in_commit;
+            let footer = if cautious { "CAUTION" } else { "CLEAR" };
+            self.render_runtime("PATROL", footer).await;
+
+            if !in_commit && self.should_check_shoulders() {
+                if let Some(avoid_angle) = self.check_shoulders().await {
+                    self.chosen_turn_angle = avoid_angle;
+                    self.turn_step().await;
+                    return;
+                }
+            }
+
+            if self.drive_forward_guarded(cautious).await {
+                Timer::after(Duration::from_millis(PATROL_PAUSE_MS)).await;
+            } else {
+                self.drive.stop_all();
+                self.note_blocked_direction(0);
+                self.obstacle_audio().await;
+                if self.last_front_distance.unwrap_or(STOP_THRESHOLD_CM) <= CRITICAL_THRESHOLD_CM
+                    && !self
+                        .back_off_from_front(self.last_front_distance.unwrap_or(STOP_THRESHOLD_CM))
+                        .await
+                {
+                    self.state = RoverState::SafeMode;
+                    return;
+                }
+                self.scan_and_choose().await;
+            }
+            return;
+        }
+
+        self.drive.stop_all();
+        self.render_runtime("SCAN", "NARROW").await;
+        Timer::after(Duration::from_millis(PATROL_PAUSE_MS)).await;
+        self.scan_and_choose().await;
+    }
+
+    async fn scan_and_choose(&mut self) {
+        self.drive.stop_all();
+        self.last_front_distance = self.front_sensor.read_min_of(FRONT_RETRY_COUNT).await;
+
+        if let Some(front_cm) = self.last_front_distance {
+            if front_cm <= CRITICAL_THRESHOLD_CM && !self.back_off_from_front(front_cm).await {
+                self.state = RoverState::SafeMode;
+                return;
             }
         }
 
-        if let Some(radar_cm) = sample_hcsr04_min_cm(&mut radar_trig, &radar_echo, 1).await {
-            sensors.radar_distance_cm = radar_cm;
-        }
+        match self.perform_scan().await {
+            ScanOutcome::Decision(decision) => {
+                self.invalid_scan_cycles = 0;
+                self.avoidance_failures = 0;
 
-        sensor_state.lock(|shared| shared.set(sensors));
-        ticker.next().await;
-    }
-}
+                if decision.target_angle_deg == 0 {
+                    self.servo.center();
+                    self.commit_until_ms = now_ms().wrapping_add(TURN_COMMIT_MS);
+                    self.state = RoverState::Patrol;
+                } else {
+                    self.chosen_turn_angle = decision.target_angle_deg;
+                    self.turn_step().await;
+                }
+            }
+            ScanOutcome::NoPath | ScanOutcome::Unusable => {
+                self.invalid_scan_cycles = self.invalid_scan_cycles.saturating_add(1);
+                self.avoidance_failures = self.avoidance_failures.saturating_add(1);
 
-#[embassy_executor::task]
-async fn oled_task(i2c: I2c<'static, I2C1, i2c::Async>, telemetry_state: &'static SharedTelemetry) {
-    let interface = I2CDisplayInterface::new(i2c);
-    let mut display = Ssd1306Async::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
-        .into_buffered_graphics_mode();
-    let _ = display.init().await;
+                if self.try_escape_turn().await {
+                    return;
+                }
 
-    loop {
-        let telemetry = telemetry_state.lock(|shared| shared.get());
-        let _ = render_oled_status(&mut display, telemetry).await;
-        Timer::after_millis(250).await;
-    }
-}
-
-#[embassy_executor::task]
-async fn alert_task(mut buzzer: Output<'static>, telemetry_state: &'static SharedTelemetry) {
-    loop {
-        let telemetry = telemetry_state.lock(|shared| shared.get());
-        match telemetry.state {
-            rover_core::RoverState::SafeMode => buzzer.set_high(),
-            _ => buzzer.set_low(),
-        }
-        Timer::after_millis(100).await;
-    }
-}
-
-#[embassy_executor::task]
-async fn servo_task(mut servo: Pwm<'static>, telemetry_state: &'static SharedTelemetry) {
-    loop {
-        let telemetry = telemetry_state.lock(|shared| shared.get());
-        set_servo_angle(&mut servo, telemetry.radar_angle_deg);
-        Timer::after_millis(60).await;
-    }
-}
-
-#[embassy_executor::task]
-async fn rover_link_task(
-    _rx_packet: &'static PacketSignal,
-    telemetry_state: &'static SharedTelemetry,
-) {
-    loop {
-        let telemetry = telemetry_state.lock(|shared| shared.get());
-        let _ = postcard::to_vec_cobs::<_, 64>(&telemetry);
-        // TODO: replace this stub with CYW43/embassy-net or UART transport on hardware bring-up.
-        Timer::after_millis(20).await;
-    }
-}
-
-async fn sample_hcsr04_cm(trig: &mut Output<'static>, echo: &Input<'static>) -> Option<u16> {
-    trig.set_low();
-    Timer::after_micros(2).await;
-    trig.set_high();
-    Timer::after_micros(10).await;
-    trig.set_low();
-
-    let start_wait = Instant::now();
-    while echo.is_low() {
-        if start_wait.elapsed() > Duration::from_millis(12) {
-            return None;
+                self.unstick_recovery_turn().await;
+            }
         }
     }
 
-    let pulse_start = Instant::now();
-    while echo.is_high() {
-        if pulse_start.elapsed() > Duration::from_millis(24) {
-            return None;
+    async fn perform_scan(&mut self) -> ScanOutcome {
+        for _ in 0..SCAN_RETRY_COUNT {
+            let mut samples: [ScanSample; SCAN_ANGLES_DEG.len()] = empty_scan_samples();
+            let mut valid_samples = 0usize;
+
+            for (idx, angle_deg) in SCAN_ANGLES_DEG.iter().enumerate() {
+                let servo_angle = *angle_deg * SERVO_DIRECTION_SIGN;
+                self.render_leds(ActionLight::Scan).await;
+                self.servo.move_to_angle(servo_angle).await;
+                Timer::after(Duration::from_millis(SCAN_SETTLE_MS)).await;
+
+                let radar_distance = self.radar_sensor.read_max_of(RADAR_RETRY_COUNT).await;
+                let distance = if *angle_deg == 0 {
+                    merge_center_clearance(self.last_front_distance, radar_distance)
+                } else {
+                    radar_distance
+                };
+
+                if distance.is_some() {
+                    valid_samples += 1;
+                }
+
+                self.last_radar_angle = *angle_deg;
+                self.last_radar_distance = distance;
+                samples[idx].angle_deg = *angle_deg;
+                samples[idx].distance_cm = distance;
+                if matches!(distance, Some(cm) if cm < SIDE_CLEAR_THRESHOLD_CM) {
+                    self.note_side_blocked(*angle_deg);
+                }
+                self.render_runtime("SCAN", clearance_label(distance)).await;
+            }
+
+            let blocked_active = now_ms() < self.blocked_until_ms;
+            if let Some(choice) = choose_direction(
+                &samples,
+                self.blocked_angle,
+                blocked_active,
+                self.prefer_left_on_tie,
+                self.left_blocked(),
+                self.right_blocked(),
+            ) {
+                return ScanOutcome::Decision(choice);
+            }
+
+            if valid_samples >= 3 {
+                return ScanOutcome::NoPath;
+            }
+        }
+
+        ScanOutcome::Unusable
+    }
+
+    async fn turn_step(&mut self) {
+        self.render_leds(ActionLight::Turn).await;
+        let footer = if self.chosen_turn_angle < 0 {
+            "LEFT"
+        } else {
+            "RIGHT"
+        };
+        self.render_runtime("TURN", footer).await;
+
+        if self.turn_guarded(self.chosen_turn_angle).await {
+            self.prefer_left_on_tie = self.chosen_turn_angle >= 0;
+            self.note_blocked_direction(-self.chosen_turn_angle);
+            self.commit_until_ms = now_ms().wrapping_add(TURN_COMMIT_MS);
+            self.servo.center();
+            self.last_radar_angle = 0;
+            self.state = RoverState::Recovery;
+        } else {
+            self.avoidance_failures = self.avoidance_failures.saturating_add(1);
+            self.note_side_blocked(self.chosen_turn_angle);
+            if self.avoidance_failures >= AVOIDANCE_FAIL_SAFE_LIMIT {
+                self.state = RoverState::SafeMode;
+            } else {
+                self.state = RoverState::Patrol;
+            }
         }
     }
 
-    let echo_us = pulse_start.elapsed().as_micros();
-    Some((echo_us / 58).min(u64::from(u16::MAX)) as u16)
-}
-
-async fn sample_hcsr04_min_cm(
-    trig: &mut Output<'static>,
-    echo: &Input<'static>,
-    attempts: u8,
-) -> Option<u16> {
-    let mut best: Option<u16> = None;
-
-    for _ in 0..attempts {
-        if let Some(cm) = sample_hcsr04_cm(trig, echo).await {
-            best = Some(best.map_or(cm, |current| current.min(cm)));
+    async fn try_escape_turn(&mut self) -> bool {
+        if self.avoidance_failures > AVOIDANCE_FAIL_SAFE_LIMIT {
+            return false;
         }
-        Timer::after_millis(25).await;
+
+        let Some(escape_angle) = self.next_escape_angle(false) else {
+            return false;
+        };
+
+        self.chosen_turn_angle = escape_angle;
+        self.render_leds(ActionLight::Turn).await;
+        self.render_runtime(
+            "TURN",
+            if escape_angle < 0 {
+                "LEFT ESC"
+            } else {
+                "RIGHT ESC"
+            },
+        )
+        .await;
+
+        if self.turn_guarded(escape_angle).await {
+            self.note_blocked_direction(-escape_angle);
+            self.commit_until_ms = now_ms().wrapping_add(TURN_COMMIT_MS);
+            self.servo.center();
+            self.last_radar_angle = 0;
+            self.state = RoverState::Recovery;
+            true
+        } else {
+            self.note_side_blocked(escape_angle);
+            false
+        }
     }
 
-    best
+    async fn unstick_recovery_turn(&mut self) {
+        self.render_runtime("UNSTICK", "REVERSE").await;
+        self.drive.reverse_all(BACKOFF_DUTY);
+        Timer::after(Duration::from_millis(UNSTICK_REVERSE_MS)).await;
+        self.drive.stop_all();
+
+        let escape_angle = self
+            .next_escape_angle(true)
+            .unwrap_or(UNSTICK_TURN_ANGLE_DEG);
+        self.chosen_turn_angle = escape_angle;
+        self.render_leds(ActionLight::Turn).await;
+        self.render_runtime(
+            "UNSTICK",
+            if escape_angle < 0 {
+                "FORCE LEFT"
+            } else {
+                "FORCE RIGHT"
+            },
+        )
+        .await;
+
+        if self.turn_guarded(escape_angle).await {
+            self.note_blocked_direction(-escape_angle);
+            self.commit_until_ms = now_ms().wrapping_add(TURN_COMMIT_MS);
+            self.servo.center();
+            self.state = RoverState::Recovery;
+        } else {
+            self.render_runtime("SAFE", "STUCK").await;
+            self.state = RoverState::SafeMode;
+        }
+    }
+
+    fn should_check_shoulders(&mut self) -> bool {
+        self.patrol_scan_frame = self.patrol_scan_frame.wrapping_add(1);
+        self.patrol_scan_frame % SHOULDER_CHECK_PERIOD == 0
+    }
+
+    async fn check_shoulders(&mut self) -> Option<i16> {
+        self.drive.stop_all();
+
+        self.servo
+            .move_to_angle(-SHOULDER_CHECK_ANGLE_DEG * SERVO_DIRECTION_SIGN)
+            .await;
+        Timer::after(Duration::from_millis(SCAN_SETTLE_MS)).await;
+        let left = self.radar_sensor.read_max_of(RADAR_RETRY_COUNT).await;
+
+        self.servo
+            .move_to_angle(SHOULDER_CHECK_ANGLE_DEG * SERVO_DIRECTION_SIGN)
+            .await;
+        Timer::after(Duration::from_millis(SCAN_SETTLE_MS)).await;
+        let right = self.radar_sensor.read_max_of(RADAR_RETRY_COUNT).await;
+
+        self.servo.center();
+        self.last_radar_angle = 0;
+        self.last_radar_distance = merge_center_clearance(left, right);
+
+        let left_close = matches!(left, Some(cm) if cm < SIDE_CLEAR_THRESHOLD_CM);
+        let right_close = matches!(right, Some(cm) if cm < SIDE_CLEAR_THRESHOLD_CM);
+
+        if right_close && !left_close {
+            self.note_side_blocked(45);
+            self.render_runtime("SIDE", "RIGHT CLOSE").await;
+            return Some(-45);
+        }
+
+        if left_close && !right_close {
+            self.note_side_blocked(-45);
+            self.render_runtime("SIDE", "LEFT CLOSE").await;
+            return Some(45);
+        }
+
+        let right_warn = matches!(right, Some(cm) if cm < SIDE_WARN_THRESHOLD_CM);
+        let left_warn = matches!(left, Some(cm) if cm < SIDE_WARN_THRESHOLD_CM);
+
+        if right_warn && !left_warn {
+            self.note_side_blocked(35);
+            self.render_runtime("SIDE", "NUDGE LEFT").await;
+            return Some(-35);
+        }
+
+        if left_warn && !right_warn {
+            self.note_side_blocked(-35);
+            self.render_runtime("SIDE", "NUDGE RIGHT").await;
+            return Some(35);
+        }
+
+        None
+    }
+
+    async fn under_attack_step(&mut self) {
+        self.drive.stop_all();
+        self.render_leds(ActionLight::UnderAttack).await;
+        self.render_runtime("ALERT", "UNDER ATTACK").await;
+        self.buzzer.under_attack_alert().await;
+        Timer::after(Duration::from_millis(450)).await;
+        self.state = RoverState::Recovery;
+    }
+
+    async fn safe_step(&mut self) {
+        self.drive.stop_all();
+        self.servo.center();
+        self.render_runtime("SAFE", "STOP").await;
+        self.safe_audio().await;
+
+        let ticks = SAFE_RETRY_DELAY_MS / 100;
+        for _ in 0..ticks {
+            self.render_leds(ActionLight::Safe).await;
+            Timer::after(Duration::from_millis(100)).await;
+        }
+
+        let front = self.front_sensor.read_min_of(FRONT_RETRY_COUNT).await;
+        self.last_front_distance = front;
+
+        if matches!(front, Some(cm) if cm > CLEAR_THRESHOLD_CM) {
+            self.state = RoverState::Recovery;
+        } else if let Some(cm) = front {
+            if cm < STOP_THRESHOLD_CM {
+                let _ = self.back_off_from_front(cm).await;
+            }
+        } else {
+            self.state = RoverState::Recovery;
+        }
+    }
+
+    async fn recovery_step(&mut self) {
+        self.drive.stop_all();
+        self.render_leds(ActionLight::Recovery).await;
+        self.render_runtime("RECOVERY", "ACK").await;
+        self.buzzer.recovery_ack().await;
+        self.invalid_front_cycles = 0;
+        self.critical_hits = 0;
+        self.invalid_scan_cycles = 0;
+        self.avoidance_failures = 0;
+        self.state = RoverState::Ready;
+    }
+
+    async fn back_off_from_front(&mut self, front_cm: u16) -> bool {
+        let max_ms = if front_cm <= CRITICAL_THRESHOLD_CM {
+            CRITICAL_BACKOFF_MAX_MS
+        } else {
+            BACKOFF_MAX_MS
+        };
+        let mut elapsed_ms = 0;
+        let mut latest = Some(front_cm);
+
+        while elapsed_ms < max_ms {
+            if matches!(latest, Some(cm) if cm >= BACKOFF_TARGET_CM) {
+                return true;
+            }
+
+            self.render_runtime("BACK", "REVERSE").await;
+            self.drive.reverse_all(BACKOFF_DUTY);
+            Timer::after(Duration::from_millis(BACKOFF_STEP_MS)).await;
+            self.drive.stop_all();
+            elapsed_ms += BACKOFF_STEP_MS;
+
+            Timer::after(Duration::from_millis(PATROL_MEASURE_SETTLE_MS)).await;
+            latest = self.front_sensor.read_min_of(1).await;
+            self.last_front_distance = latest;
+
+            if latest.is_none() {
+                return true;
+            }
+        }
+
+        latest.map_or(true, |cm| cm > STOP_THRESHOLD_CM)
+    }
+
+    async fn drive_forward_guarded(&mut self, committed: bool) -> bool {
+        let mut remaining_ms = PATROL_PULSE_MS;
+        let drive_duty = if committed {
+            PATROL_COMMIT_DUTY
+        } else {
+            PATROL_DUTY
+        };
+
+        while remaining_ms > 0 {
+            let before = self.front_sensor.read_min_of(1).await;
+            self.last_front_distance = before;
+            let can_drive = front_allows_drive(before, committed);
+
+            if !can_drive {
+                self.drive.stop_all();
+                return false;
+            }
+
+            let step_ms = remaining_ms.min(PATROL_GUARD_STEP_MS);
+            self.drive.forward_all(drive_duty);
+            Timer::after(Duration::from_millis(step_ms)).await;
+            self.drive.stop_all();
+            remaining_ms -= step_ms;
+
+            Timer::after(Duration::from_millis(PATROL_MEASURE_SETTLE_MS)).await;
+            let front = self.front_sensor.read_min_of(1).await;
+            self.last_front_distance = front;
+            if matches!(front, Some(cm) if cm < STOP_THRESHOLD_CM) {
+                return false;
+            }
+        }
+
+        self.drive.stop_all();
+        true
+    }
+
+    async fn turn_guarded(&mut self, angle: i16) -> bool {
+        let mut remaining_ms = turn_duration_ms(angle);
+        let mut elapsed_ms = 0;
+        let physical_angle = angle * TURN_DIRECTION_SIGN;
+
+        while remaining_ms > 0 {
+            let step_ms = remaining_ms.min(TURN_GUARD_STEP_MS);
+
+            if physical_angle < 0 {
+                self.drive.apply(MotorOutput {
+                    left: -TURN_INNER_DUTY,
+                    right: TURN_DUTY,
+                });
+            } else {
+                self.drive.apply(MotorOutput {
+                    left: TURN_DUTY,
+                    right: -TURN_INNER_DUTY,
+                });
+            }
+
+            Timer::after(Duration::from_millis(step_ms)).await;
+            self.drive.stop_all();
+            remaining_ms -= step_ms;
+            elapsed_ms += step_ms;
+
+            Timer::after(Duration::from_millis(PATROL_MEASURE_SETTLE_MS)).await;
+            let front = self.front_sensor.read_min_of(1).await;
+            self.last_front_distance = front;
+
+            if elapsed_ms >= TURN_SENSOR_GRACE_MS
+                && matches!(front, Some(cm) if cm <= CRITICAL_THRESHOLD_CM / 2)
+            {
+                let _ = self
+                    .back_off_from_front(front.unwrap_or(CRITICAL_THRESHOLD_CM))
+                    .await;
+                return false;
+            }
+        }
+
+        Timer::after(Duration::from_millis(TURN_SETTLE_MS)).await;
+        true
+    }
+
+    async fn render_leds(&mut self, action: ActionLight) {
+        self.leds.render(self.state, action, self.led_frame).await;
+        self.led_frame = self.led_frame.wrapping_add(1);
+    }
+
+    async fn ready_audio(&mut self) {
+        let now = now_ms();
+        if cooldown_elapsed(now, self.last_ready_beep_ms, AUDIO_READY_COOLDOWN_MS) {
+            self.last_ready_beep_ms = now;
+            self.buzzer.ready_beep().await;
+        }
+    }
+
+    async fn obstacle_audio(&mut self) {
+        let now = now_ms();
+        if cooldown_elapsed(now, self.last_warning_beep_ms, AUDIO_WARNING_COOLDOWN_MS) {
+            self.last_warning_beep_ms = now;
+            self.buzzer.obstacle_warning().await;
+        }
+    }
+
+    async fn safe_audio(&mut self) {
+        let now = now_ms();
+        if cooldown_elapsed(now, self.last_safe_beep_ms, AUDIO_SAFE_COOLDOWN_MS) {
+            self.last_safe_beep_ms = now;
+            self.buzzer.safe_mode_tick().await;
+        }
+    }
+
+    async fn critical_audio(&mut self) {
+        self.last_warning_beep_ms = now_ms();
+        self.buzzer.critical_fault().await;
+    }
+
+    async fn render_runtime(&mut self, action: &'static str, footer: &'static str) {
+        let view = RuntimeView {
+            state: self.state,
+            front_distance_cm: self.last_front_distance,
+            radar_angle_deg: self.last_radar_angle,
+            radar_distance_cm: self.last_radar_distance,
+            action,
+            footer,
+        };
+        let _ = display::render_runtime(&mut self.display, &view).await;
+    }
+
+    fn note_blocked_direction(&mut self, angle: i16) {
+        self.blocked_angle = Some(angle.clamp(-90, 90));
+        self.blocked_until_ms = now_ms().wrapping_add(BLOCKED_DIRECTION_COOLDOWN_MS);
+    }
+
+    fn note_side_blocked(&mut self, angle: i16) {
+        let until = now_ms().wrapping_add(BLOCKED_DIRECTION_COOLDOWN_MS);
+        if angle < 0 {
+            self.left_blocked_until_ms = until;
+        } else if angle > 0 {
+            self.right_blocked_until_ms = until;
+        }
+    }
+
+    fn left_blocked(&self) -> bool {
+        now_ms() < self.left_blocked_until_ms
+    }
+
+    fn right_blocked(&self) -> bool {
+        now_ms() < self.right_blocked_until_ms
+    }
+
+    fn next_escape_angle(&self, ignore_blocked_if_needed: bool) -> Option<i16> {
+        let left = ESCAPE_TURN_ANGLE_DEG;
+        let right = -ESCAPE_TURN_ANGLE_DEG;
+        let prefer_left = self.avoidance_failures % 2 == 1;
+        let left_blocked = self.left_blocked();
+        let right_blocked = self.right_blocked();
+
+        if ignore_blocked_if_needed && left_blocked && right_blocked {
+            return if self.left_blocked_until_ms <= self.right_blocked_until_ms {
+                Some(left)
+            } else {
+                Some(right)
+            };
+        }
+
+        if prefer_left {
+            if !left_blocked {
+                Some(left)
+            } else if !right_blocked {
+                Some(right)
+            } else {
+                None
+            }
+        } else if !right_blocked {
+            Some(right)
+        } else if !left_blocked {
+            Some(left)
+        } else {
+            None
+        }
+    }
 }
 
-async fn render_oled_status<DI>(
-    display: &mut Ssd1306Async<
-        DI,
-        DisplaySize128x64,
-        mode::BufferedGraphicsModeAsync<DisplaySize128x64>,
-    >,
-    telemetry: Telemetry,
-) -> Result<(), ()>
-where
-    DI: display_interface::AsyncWriteOnlyDataCommand,
-{
-    let style = MonoTextStyleBuilder::new()
-        .font(&FONT_5X8)
-        .text_color(BinaryColor::On)
-        .build();
-    let mut line: String<32> = String::new();
-
-    display.clear_buffer();
-
-    let _ = write!(line, "SECURE ROVER");
-    Text::with_baseline(&line, Point::new(0, 0), style, Baseline::Top)
-        .draw(display)
-        .map_err(|_| ())?;
-
-    line.clear();
-    let _ = write!(line, "STATE {:?}", telemetry.state);
-    Text::with_baseline(&line, Point::new(0, 11), style, Baseline::Top)
-        .draw(display)
-        .map_err(|_| ())?;
-
-    line.clear();
-    let _ = write!(line, "THREAT {:03}", telemetry.threat_score);
-    Text::with_baseline(&line, Point::new(0, 22), style, Baseline::Top)
-        .draw(display)
-        .map_err(|_| ())?;
-
-    line.clear();
-    let _ = write!(line, "FRONT {:03} cm", telemetry.front_distance_cm);
-    Text::with_baseline(&line, Point::new(0, 33), style, Baseline::Top)
-        .draw(display)
-        .map_err(|_| ())?;
-
-    line.clear();
-    let _ = write!(
-        line,
-        "RADAR {:+03} {:03}cm",
-        telemetry.radar_angle_deg, telemetry.radar_distance_cm
-    );
-    Text::with_baseline(&line, Point::new(0, 44), style, Baseline::Top)
-        .draw(display)
-        .map_err(|_| ())?;
-
-    line.clear();
-    let _ = write!(line, "SEQ {}", telemetry.last_sequence);
-    Text::with_baseline(&line, Point::new(0, 55), style, Baseline::Top)
-        .draw(display)
-        .map_err(|_| ())?;
-
-    display.flush().await.map_err(|_| ())
+fn merge_center_clearance(front_distance: Option<u16>, radar_distance: Option<u16>) -> Option<u16> {
+    match (front_distance, radar_distance) {
+        (Some(front), Some(radar)) => Some(front.min(radar)),
+        (Some(front), None) => Some(front),
+        (None, Some(radar)) => Some(radar),
+        (None, None) => None,
+    }
 }
 
-fn set_servo_angle(servo: &mut Pwm<'static>, angle: i16) {
-    let angle = angle.clamp(-85, 85) + 85;
-    let pulse_us = 1050u32 + (900u32 * angle as u32 / 170);
-    let duty = pulse_us * u32::from(servo.max_duty_cycle()) / 20_000;
-    let _ = servo.set_duty_cycle(duty as u16);
+fn front_allows_drive(front: Option<u16>, committed: bool) -> bool {
+    match front {
+        Some(cm) if committed => cm > STOP_THRESHOLD_CM,
+        Some(cm) => cm >= CAUTION_THRESHOLD_CM,
+        None => true,
+    }
 }
 
-fn pwm_50hz_config() -> PwmConfig {
-    let mut config = PwmConfig::default();
-    config.top = 20_000;
-    config.divider = 125u8.into();
-    config
+fn cooldown_elapsed(now: u32, last: u32, cooldown_ms: u32) -> bool {
+    last == 0 || now.wrapping_sub(last) >= cooldown_ms
 }
 
 fn pwm_motor_config() -> PwmConfig {
