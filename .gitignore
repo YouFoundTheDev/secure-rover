@@ -1,7 +1,10 @@
 target/
 **/target/
 /.DS_Store
+/.codex_write_check
 /certs/
 **/*.uf2
 **/*.elf
 **/*.bin
+!firmware/cyw43-firmware/
+!firmware/cyw43-firmware/*.bin
