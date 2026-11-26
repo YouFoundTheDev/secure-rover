@@ -1,0 +1,16 @@
+[package]
+name = "station-core"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = ["std"]
+std = ["postcard/use-std"]
+
+[dependencies]
+heapless = "0.9"
+rover-core = { path = "../rover-core", default-features = false, features = ["serde"] }
+serde = { version = "1", default-features = false, features = ["derive"] }
+postcard = { version = "1", default-features = false }

@@ -42,6 +42,62 @@ impl RoverState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
+pub enum LinkStatus {
+    NoSession = 0,
+    Healthy = 1,
+    Degraded = 2,
+    Lost = 3,
+}
+
+impl LinkStatus {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::NoSession),
+            1 => Some(Self::Healthy),
+            2 => Some(Self::Degraded),
+            3 => Some(Self::Lost),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
+pub enum StatusCode {
+    Idle = 0,
+    Holding = 1,
+    ManualControl = 2,
+    Patrolling = 3,
+    ObstacleDetected = 4,
+    RadarScanning = 5,
+    TurnChosen = 6,
+    UnderAttack = 7,
+    SafeMode = 8,
+    Recovering = 9,
+}
+
+impl StatusCode {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Idle),
+            1 => Some(Self::Holding),
+            2 => Some(Self::ManualControl),
+            3 => Some(Self::Patrolling),
+            4 => Some(Self::ObstacleDetected),
+            5 => Some(Self::RadarScanning),
+            6 => Some(Self::TurnChosen),
+            7 => Some(Self::UnderAttack),
+            8 => Some(Self::SafeMode),
+            9 => Some(Self::Recovering),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SafetyAction {
     AcceptCommand,
     LimitMotion,
@@ -54,7 +110,11 @@ pub enum SafetyAction {
 pub struct Telemetry {
     pub state: RoverState,
     pub mode: Mode,
+    pub link_status: LinkStatus,
+    pub status_code: StatusCode,
     pub threat_score: u8,
+    pub safe_mode_active: bool,
+    pub recovery_active: bool,
     pub front_distance_cm: u16,
     pub radar_angle_deg: i16,
     pub radar_distance_cm: u16,
@@ -67,7 +127,11 @@ impl Default for Telemetry {
         Self {
             state: RoverState::Boot,
             mode: Mode::Hold,
+            link_status: LinkStatus::NoSession,
+            status_code: StatusCode::Idle,
             threat_score: 0,
+            safe_mode_active: false,
+            recovery_active: false,
             front_distance_cm: 0,
             radar_angle_deg: 0,
             radar_distance_cm: 0,

@@ -1,7 +1,7 @@
 use crate::{
-    protocol::{CommandPacket, ManualDrive, PacketError},
+    protocol::{ControlPacket, ManualDrive, PacketError},
     resilience::{LinkMonitor, LinkPolicy, LinkReport},
-    state::{RoverState, SafetyAction, Telemetry},
+    state::{LinkStatus, RoverState, SafetyAction, StatusCode, Telemetry},
 };
 
 const FRONT_CRITICAL_CM: u16 = 14;
@@ -74,10 +74,10 @@ impl RoverController {
         self.motors
     }
 
-    pub fn accept_packet(&mut self, packet: CommandPacket, now_ms: u32) -> LinkReport {
+    pub fn accept_packet(&mut self, packet: ControlPacket, now_ms: u32) -> LinkReport {
         let report = self.monitor.accept_packet(packet, now_ms);
         self.last_drive = if report.action == SafetyAction::AcceptCommand {
-            packet.drive
+            packet.payload.drive
         } else {
             ManualDrive::STOP
         };
@@ -122,7 +122,11 @@ impl RoverController {
     fn apply_report(&mut self, report: LinkReport) {
         self.telemetry.state = report.state;
         self.telemetry.mode = self.monitor.mode();
+        self.telemetry.link_status = link_status_for_report(report);
+        self.telemetry.status_code = status_code_for_state(report.state);
         self.telemetry.threat_score = report.threat_score;
+        self.telemetry.safe_mode_active = report.state == RoverState::SafeMode;
+        self.telemetry.recovery_active = report.state == RoverState::Recovery;
         self.telemetry.last_sequence = self.monitor.last_sequence();
         self.motors = MotorOutput::from_drive(self.last_drive, report.action);
 
@@ -190,6 +194,26 @@ impl RoverController {
     }
 }
 
+fn link_status_for_report(report: LinkReport) -> LinkStatus {
+    match report.action {
+        SafetyAction::EnterSafeMode | SafetyAction::StopMotors => LinkStatus::Lost,
+        SafetyAction::LimitMotion => LinkStatus::Degraded,
+        SafetyAction::AcceptCommand => LinkStatus::Healthy,
+    }
+}
+
+fn status_code_for_state(state: RoverState) -> StatusCode {
+    match state {
+        RoverState::Boot => StatusCode::Idle,
+        RoverState::Ready => StatusCode::Holding,
+        RoverState::Manual => StatusCode::ManualControl,
+        RoverState::Patrol => StatusCode::Patrolling,
+        RoverState::UnderAttack => StatusCode::UnderAttack,
+        RoverState::SafeMode => StatusCode::SafeMode,
+        RoverState::Recovery => StatusCode::Recovering,
+    }
+}
+
 fn triangular_wave(tick: u32, amplitude: u16) -> u16 {
     let period = u32::from(amplitude) * 2;
     let phase = tick % period;
@@ -205,7 +229,7 @@ fn triangular_wave(tick: u32, amplitude: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FaultConfig, Mode};
+    use crate::{ControlFlags, ControlPayload, FaultConfig, Mode};
 
     #[test]
     fn motor_mix_limits_under_attack() {
@@ -233,7 +257,7 @@ mod tests {
     #[test]
     fn controller_stops_on_estop() {
         let mut controller = RoverController::new(LinkPolicy::default());
-        let report = controller.accept_packet(CommandPacket::safe_stop(1, 10), 10);
+        let report = controller.accept_packet(ControlPacket::safe_stop(1, 10), 10);
 
         assert_eq!(report.state, RoverState::SafeMode);
         assert_eq!(controller.motors(), MotorOutput::STOP);
@@ -242,13 +266,15 @@ mod tests {
     #[test]
     fn controller_updates_telemetry_from_command() {
         let mut controller = RoverController::new(LinkPolicy::default());
-        let packet = CommandPacket {
+        let packet = ControlPacket {
             sequence: 1,
             tick_ms: 10,
-            mode: Mode::Patrol,
-            drive: ManualDrive::STOP,
-            estop: false,
-            fault: FaultConfig::default(),
+            payload: ControlPayload {
+                mode: Mode::Patrol,
+                flags: ControlFlags::PATROL,
+                drive: ManualDrive::STOP,
+                fault: FaultConfig::default(),
+            },
         };
 
         controller.accept_packet(packet, 10);
@@ -272,16 +298,18 @@ mod tests {
     fn local_guard_blocks_forward_motion_when_front_is_close() {
         let mut controller = RoverController::new(LinkPolicy::default());
         controller.update_front_distance_cm(FRONT_CRITICAL_CM);
-        let packet = CommandPacket {
+        let packet = ControlPacket {
             sequence: 1,
             tick_ms: 10,
-            mode: Mode::Manual,
-            drive: ManualDrive {
-                throttle: 700,
-                steering: 0,
+            payload: ControlPayload {
+                mode: Mode::Manual,
+                flags: ControlFlags::MANUAL,
+                drive: ManualDrive {
+                    throttle: 700,
+                    steering: 0,
+                },
+                fault: FaultConfig::default(),
             },
-            estop: false,
-            fault: FaultConfig::default(),
         };
 
         controller.accept_packet(packet, 10);
@@ -293,16 +321,18 @@ mod tests {
     fn local_guard_allows_reverse_when_front_is_close() {
         let mut controller = RoverController::new(LinkPolicy::default());
         controller.update_front_distance_cm(FRONT_CRITICAL_CM);
-        let packet = CommandPacket {
+        let packet = ControlPacket {
             sequence: 1,
             tick_ms: 10,
-            mode: Mode::Manual,
-            drive: ManualDrive {
-                throttle: -450,
-                steering: 0,
+            payload: ControlPayload {
+                mode: Mode::Manual,
+                flags: ControlFlags::MANUAL,
+                drive: ManualDrive {
+                    throttle: -450,
+                    steering: 0,
+                },
+                fault: FaultConfig::default(),
             },
-            estop: false,
-            fault: FaultConfig::default(),
         };
 
         controller.accept_packet(packet, 10);

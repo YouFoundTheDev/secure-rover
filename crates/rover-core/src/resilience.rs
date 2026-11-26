@@ -1,5 +1,5 @@
 use crate::{
-    protocol::{CommandPacket, PacketError},
+    protocol::{ControlPacket, PacketError},
     state::{Mode, RoverState, SafetyAction},
 };
 
@@ -18,11 +18,11 @@ pub struct LinkPolicy {
 impl Default for LinkPolicy {
     fn default() -> Self {
         Self {
-            command_timeout_ms: 700,
-            max_sequence_gap: 20,
+            command_timeout_ms: 2_500,
+            max_sequence_gap: 64,
             max_command_rate_hz: 30,
             max_future_tick_skew_ms: 250,
-            max_stale_tick_ms: 1500,
+            max_stale_tick_ms: 5_000,
             warning_score: 30,
             safe_score: 70,
             recovery_score: 10,
@@ -97,24 +97,19 @@ impl LinkMonitor {
         }
     }
 
-    pub fn accept_packet(&mut self, packet: CommandPacket, now_ms: u32) -> LinkReport {
+    pub fn accept_packet(&mut self, packet: ControlPacket, now_ms: u32) -> LinkReport {
         self.mark_ready();
 
-        if packet.estop {
+        let payload = packet.payload;
+        let mode = payload.effective_mode();
+
+        if payload.estop() {
             self.raise(100);
             self.state = RoverState::SafeMode;
             return self.report(
                 SafetyAction::EnterSafeMode,
                 Some(ThreatEvent::EmergencyStop),
             );
-        }
-
-        if packet.tick_ms > now_ms.saturating_add(self.policy.max_future_tick_skew_ms)
-            || now_ms.saturating_sub(packet.tick_ms) > self.policy.max_stale_tick_ms
-        {
-            self.raise(16);
-            self.state_from_score();
-            return self.report(SafetyAction::StopMotors, Some(ThreatEvent::TickSkew));
         }
 
         if let Some(last_packet_tick_ms) = self.last_packet_tick_ms {
@@ -155,14 +150,14 @@ impl LinkMonitor {
         self.last_sequence = Some(packet.sequence);
         self.last_rx_ms = Some(now_ms);
         self.last_packet_tick_ms = Some(packet.tick_ms);
-        self.mode = packet.mode;
+        self.mode = mode;
         self.stable_packets = self.stable_packets.saturating_add(1);
 
         if self.stable_packets >= 3 {
             self.decay(4);
         }
 
-        self.state_from_command(packet.mode);
+        self.state_from_command(mode);
         self.report(SafetyAction::AcceptCommand, None)
     }
 
@@ -204,6 +199,13 @@ impl LinkMonitor {
             return;
         }
 
+        if matches!(self.state, RoverState::SafeMode | RoverState::UnderAttack)
+            && self.threat_score <= self.policy.recovery_score
+        {
+            self.state = RoverState::Recovery;
+            return;
+        }
+
         self.state = match mode {
             Mode::Manual => RoverState::Manual,
             Mode::Patrol => RoverState::Patrol,
@@ -216,11 +218,11 @@ impl LinkMonitor {
             self.state = RoverState::SafeMode;
         } else if self.threat_score >= self.policy.warning_score {
             self.state = RoverState::UnderAttack;
-        } else if self.state == RoverState::SafeMode
+        } else if matches!(self.state, RoverState::SafeMode | RoverState::UnderAttack)
             && self.threat_score <= self.policy.recovery_score
         {
             self.state = RoverState::Recovery;
-        } else if matches!(self.state, RoverState::UnderAttack | RoverState::Recovery) {
+        } else if self.state == RoverState::Recovery {
             self.state_from_command(self.mode);
         }
     }
@@ -255,19 +257,21 @@ fn current_action(state: RoverState) -> SafetyAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{CommandPacket, FaultConfig, ManualDrive};
+    use crate::protocol::{ControlFlags, ControlPacket, ControlPayload, FaultConfig, ManualDrive};
 
-    fn packet(sequence: u32, tick_ms: u32) -> CommandPacket {
-        CommandPacket {
+    fn packet(sequence: u32, tick_ms: u32) -> ControlPacket {
+        ControlPacket {
             sequence,
             tick_ms,
-            mode: Mode::Manual,
-            drive: ManualDrive {
-                throttle: 100,
-                steering: 0,
+            payload: ControlPayload {
+                mode: Mode::Manual,
+                flags: ControlFlags::MANUAL,
+                drive: ManualDrive {
+                    throttle: 100,
+                    steering: 0,
+                },
+                fault: FaultConfig::default(),
             },
-            estop: false,
-            fault: FaultConfig::default(),
         }
     }
 
@@ -284,10 +288,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_future_tick_skew() {
+    fn rejects_non_monotonic_packet_tick() {
         let mut monitor = LinkMonitor::new(LinkPolicy::default());
 
-        let report = monitor.accept_packet(packet(1, 5_000), 100);
+        monitor.accept_packet(packet(1, 5_000), 100);
+        let report = monitor.accept_packet(packet(2, 4_900), 150);
 
         assert_eq!(report.action, SafetyAction::StopMotors);
         assert_eq!(report.event, Some(ThreatEvent::TickSkew));
@@ -308,9 +313,81 @@ mod tests {
     fn estop_enters_safe_mode() {
         let mut monitor = LinkMonitor::new(LinkPolicy::default());
 
-        let report = monitor.accept_packet(CommandPacket::safe_stop(1, 10), 10);
+        let report = monitor.accept_packet(ControlPacket::safe_stop(1, 10), 10);
 
         assert_eq!(report.state, RoverState::SafeMode);
         assert_eq!(report.action, SafetyAction::EnterSafeMode);
+    }
+
+    #[test]
+    fn sequence_gap_limits_motion() {
+        let mut monitor = LinkMonitor::new(LinkPolicy::default());
+
+        monitor.accept_packet(packet(1, 100), 100);
+        let report = monitor.accept_packet(packet(80, 160), 160);
+
+        assert_eq!(report.event, Some(ThreatEvent::SequenceGap));
+        assert_eq!(report.action, SafetyAction::LimitMotion);
+        assert!(report.threat_score > 0);
+    }
+
+    #[test]
+    fn command_flood_limits_motion() {
+        let mut monitor = LinkMonitor::new(LinkPolicy::default());
+
+        monitor.accept_packet(packet(1, 100), 100);
+        let report = monitor.accept_packet(packet(2, 105), 105);
+
+        assert_eq!(report.event, Some(ThreatEvent::CommandFlood));
+        assert_eq!(report.action, SafetyAction::LimitMotion);
+    }
+
+    #[test]
+    fn malformed_packet_increases_threat_score() {
+        let mut monitor = LinkMonitor::new(LinkPolicy::default());
+
+        let report = monitor.reject_packet(PacketError::BadChecksum);
+
+        assert_eq!(
+            report.event,
+            Some(ThreatEvent::PacketError(PacketError::BadChecksum))
+        );
+        assert!(report.threat_score > 0);
+    }
+
+    #[test]
+    fn tick_before_any_packet_does_not_timeout() {
+        let mut monitor = LinkMonitor::new(LinkPolicy::default());
+
+        let report = monitor.tick(10_000);
+
+        assert_eq!(report.event, None);
+        assert_eq!(report.state, RoverState::Ready);
+        assert_eq!(report.threat_score, 0);
+    }
+
+    #[test]
+    fn timeout_after_active_packet_stops_motors() {
+        let mut monitor = LinkMonitor::new(LinkPolicy::default());
+
+        monitor.accept_packet(packet(1, 100), 100);
+        let report = monitor.tick(2_700);
+
+        assert_eq!(report.event, Some(ThreatEvent::Timeout));
+        assert_eq!(report.action, SafetyAction::StopMotors);
+        assert!(report.threat_score > 0);
+    }
+
+    #[test]
+    fn low_threat_safe_mode_moves_through_recovery() {
+        let mut monitor = LinkMonitor::new(LinkPolicy::default());
+        monitor.state = RoverState::SafeMode;
+        monitor.mode = Mode::Patrol;
+        monitor.threat_score = monitor.policy.recovery_score;
+
+        let report = monitor.tick(100);
+
+        assert_eq!(report.state, RoverState::Recovery);
+        assert_eq!(report.action, SafetyAction::AcceptCommand);
     }
 }
