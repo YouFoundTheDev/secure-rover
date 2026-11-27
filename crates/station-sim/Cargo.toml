@@ -7,5 +7,7 @@ license.workspace = true
 
 [dependencies]
 rover-core = { path = "../rover-core" }
+station-core = { path = "../station-core" }
+heapless = "0.9"
 rustls = "0.23"
 rustls-pemfile = "2"

@@ -1,13 +1,26 @@
+const CONFIG = window.__SECURE_ROVER_CONFIG__ ?? {
+  apiBase: "/api",
+  apiToken: "",
+  secureTransport: location.protocol === "https:",
+  channelLabel: location.protocol === "https:" ? "HTTPS/TLS" : "HTTP DEV",
+  pollingMs: 300,
+};
+
 const state = {
   mode: "MANUAL",
   fault: "NONE",
   throttle: 0,
   steering: 0,
+  activeDrive: "stop",
+  armed: false,
+  estop: false,
   loss: 0,
   delay: 0,
   sequence: 0,
   threat: 0,
   roverState: "READY",
+  linkStatus: "NO_SESSION",
+  statusCode: "IDLE",
   frontDistance: 0,
   frontStatus: "CLEAR",
   radarAngle: 0,
@@ -20,12 +33,19 @@ const state = {
   batteryMv: 0,
   motorLeft: 0,
   motorRight: 0,
+  recoveryActive: false,
+  safeModeActive: false,
   events: [],
+  radarHistory: [],
 };
+
+let driveRepeatTimer = null;
+let activeDriveButton = null;
 
 const els = {
   state: document.querySelector("#state"),
   mode: document.querySelector("#mode"),
+  linkSummary: document.querySelector("#linkSummary"),
   sequence: document.querySelector("#sequence"),
   threatFill: document.querySelector("#threatFill"),
   threatValue: document.querySelector("#threatValue"),
@@ -42,6 +62,13 @@ const els = {
   motors: document.querySelector("#motors"),
   link: document.querySelector("#link"),
   tlsState: document.querySelector("#tlsState"),
+  attackProfile: document.querySelector("#attackProfile"),
+  stationArm: document.querySelector("#stationArm"),
+  statusCode: document.querySelector("#statusCode"),
+  recoveryState: document.querySelector("#recoveryState"),
+  stationState: document.querySelector("#stationState"),
+  estopState: document.querySelector("#estopState"),
+  enable: document.querySelector("#enable"),
   events: document.querySelector("#events"),
   radar: document.querySelector("#radar"),
   loss: document.querySelector("#loss"),
@@ -53,80 +80,150 @@ const els = {
 document.querySelectorAll("[data-mode]").forEach((button) => {
   button.addEventListener("click", async () => {
     state.mode = button.dataset.mode;
-    setActive("[data-mode]", button);
-    await postForm("/api/command", {
-      mode: state.mode,
-      throttle: state.throttle,
-      steering: state.steering,
-    });
+    await sendCommandSnapshot();
   });
 });
 
 document.querySelectorAll("[data-fault]").forEach((button) => {
   button.addEventListener("click", async () => {
     state.fault = button.dataset.fault;
-    setActive("[data-fault]", button);
     await sendFault();
   });
 });
 
 document.querySelectorAll("[data-drive]").forEach((button) => {
-  button.addEventListener("click", () => {
-    sendDrive(button.dataset.drive);
+  const direction = button.dataset.drive;
+  if (direction === "stop") {
+    button.addEventListener("click", () => {
+      void stopDrive();
+    });
+    return;
+  }
+
+  button.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    button.setPointerCapture?.(event.pointerId);
+    void beginDrive(direction, button);
   });
+
+  const stop = (event) => {
+    event?.preventDefault?.();
+    void stopDrive();
+  };
+
+  button.addEventListener("pointerup", stop);
+  button.addEventListener("pointercancel", stop);
+  button.addEventListener("pointerleave", stop);
+  button.addEventListener("lostpointercapture", stop);
+});
+
+window.addEventListener("blur", () => {
+  if (state.throttle !== 0 || state.steering !== 0) {
+    void stopDrive();
+  }
+});
+
+window.addEventListener("pointerup", () => {
+  if (state.activeDrive !== "stop") {
+    void stopDrive();
+  }
+});
+
+els.enable.addEventListener("click", async () => {
+  state.armed = !state.armed;
+  await sendCommandSnapshot();
 });
 
 els.loss.addEventListener("input", () => {
   state.loss = Number(els.loss.value);
-  sendFault();
+  els.lossValue.textContent = `${state.loss}%`;
+  void sendFault();
 });
 
 els.delay.addEventListener("input", () => {
   state.delay = Number(els.delay.value);
-  sendFault();
+  els.delayValue.textContent = `${state.delay} ms`;
+  void sendFault();
 });
 
 document.querySelector("#estop").addEventListener("click", async () => {
-  await postForm("/api/estop", {});
+  await postForm("/estop", {});
   await refresh();
 });
 
 document.querySelector("#reset").addEventListener("click", async () => {
   state.throttle = 0;
   state.steering = 0;
-  await postForm("/api/reset", {});
+  await postForm("/reset", {});
   await refresh();
 });
 
-function setActive(selector, active) {
-  document.querySelectorAll(selector).forEach((button) => {
-    button.classList.toggle("active", button === active);
-  });
-}
-
-async function sendDrive(direction) {
+function applyDriveVector(direction) {
   const vectors = {
-    forward: [600, 0],
-    back: [-450, 0],
-    left: [240, -500],
-    right: [240, 500],
+    forward: [720, 0],
+    back: [-520, 0],
+    left: [320, -680],
+    right: [320, 680],
     stop: [0, 0],
   };
 
   const [throttle, steering] = vectors[direction] ?? [0, 0];
+  state.activeDrive = direction;
   state.throttle = throttle;
   state.steering = steering;
+}
 
-  await postForm("/api/command", {
+function setDriveButton(button) {
+  if (activeDriveButton && activeDriveButton !== button) {
+    activeDriveButton.classList.remove("active-drive");
+  }
+  activeDriveButton = button ?? null;
+  activeDriveButton?.classList.add("active-drive");
+}
+
+function clearDriveButton() {
+  activeDriveButton?.classList.remove("active-drive");
+  activeDriveButton = null;
+}
+
+function clearDriveRepeat() {
+  if (driveRepeatTimer !== null) {
+    window.clearInterval(driveRepeatTimer);
+    driveRepeatTimer = null;
+  }
+}
+
+async function beginDrive(direction, button) {
+  clearDriveRepeat();
+  state.mode = "MANUAL";
+  applyDriveVector(direction);
+  setDriveButton(button);
+  await sendCommandSnapshot();
+
+  driveRepeatTimer = window.setInterval(() => {
+    void sendCommandSnapshot();
+  }, 120);
+}
+
+async function stopDrive() {
+  clearDriveRepeat();
+  clearDriveButton();
+  applyDriveVector("stop");
+  await sendCommandSnapshot();
+}
+
+async function sendCommandSnapshot() {
+  await postForm("/command", {
     mode: state.mode,
-    throttle,
-    steering,
+    throttle: state.throttle,
+    steering: state.steering,
+    arm: state.armed ? "1" : "0",
   });
-  await refresh();
+  render();
 }
 
 async function sendFault() {
-  await postForm("/api/fault", {
+  await postForm("/fault", {
     mode: state.fault,
     loss: state.loss,
     delay: state.delay,
@@ -135,11 +232,12 @@ async function sendFault() {
 
 async function postForm(path, fields) {
   const body = new URLSearchParams(fields);
-  const response = await fetch(path, {
+  const response = await fetch(`${CONFIG.apiBase}${path}`, {
     method: "POST",
-    headers: {
+    headers: apiHeaders({
       "Content-Type": "application/x-www-form-urlencoded",
-    },
+    }),
+    cache: "no-store",
     body,
   });
 
@@ -148,41 +246,75 @@ async function postForm(path, fields) {
   }
 }
 
+function apiHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (CONFIG.apiToken) {
+    headers.Authorization = `Bearer ${CONFIG.apiToken}`;
+  }
+  return headers;
+}
+
 async function refresh() {
   try {
-    const response = await fetch("/api/telemetry", { cache: "no-store" });
+    const response = await fetch(`${CONFIG.apiBase}/telemetry`, {
+      cache: "no-store",
+      headers: apiHeaders(),
+    });
+
     if (!response.ok) {
       throw new Error(`telemetry failed: ${response.status}`);
     }
 
     const telemetry = await response.json();
-    state.roverState = telemetry.state;
-    state.mode = telemetry.mode === "HOLD" ? state.mode : telemetry.mode;
+    state.roverState = telemetry.state ?? state.roverState;
+    state.mode = telemetry.mode ?? state.mode;
+    state.armed = Boolean(telemetry.armed);
+    state.estop = Boolean(telemetry.estop);
+    state.linkStatus = telemetry.linkStatus ?? "NO_SESSION";
+    state.statusCode = telemetry.statusCode ?? "IDLE";
     state.threat = Number(telemetry.threat ?? 0);
     state.frontDistance = Number(telemetry.frontDistanceCm ?? 0);
     state.frontStatus = telemetry.frontStatus ?? frontStatusFromDistance(state.frontDistance);
-    state.radarAngle = telemetry.radarAngleDeg;
-    state.radarDistance = telemetry.radarDistanceCm;
+    state.radarAngle = Number(telemetry.radarAngleDeg ?? 0);
+    state.radarDistance = Number(telemetry.radarDistanceCm ?? 0);
     state.autonomyAction = telemetry.autonomyAction ?? "HOLD";
     state.safetyNote = telemetry.safetyNote ?? "";
     state.criticalThreshold = Number(telemetry.criticalThresholdCm ?? state.criticalThreshold);
     state.stopThreshold = Number(telemetry.stopThresholdCm ?? state.stopThreshold);
     state.clearThreshold = Number(telemetry.clearThresholdCm ?? state.clearThreshold);
-    state.batteryMv = telemetry.batteryMv;
-    state.sequence = telemetry.lastSequence;
-    state.motorLeft = telemetry.motorLeft;
-    state.motorRight = telemetry.motorRight;
+    state.batteryMv = Number(telemetry.batteryMv ?? 0);
+    state.sequence = Number(telemetry.lastSequence ?? 0);
+    state.motorLeft = Number(telemetry.motorLeft ?? 0);
+    state.motorRight = Number(telemetry.motorRight ?? 0);
     state.events = telemetry.events ?? [];
-    state.fault = telemetry.fault;
-    state.loss = telemetry.lossPercent;
-    state.delay = telemetry.delayMs;
-    els.link.textContent = "connected";
-    els.channel.textContent = location.protocol === "https:" ? "TLS" : "HTTP";
-    els.tlsState.textContent = location.protocol === "https:" ? "secure" : "local";
+    state.fault = telemetry.fault ?? state.fault;
+    state.loss = Number(telemetry.lossPercent ?? state.loss ?? 0);
+    state.delay = Number(telemetry.delayMs ?? state.delay ?? 0);
+    state.safeModeActive = Boolean(telemetry.safeModeActive);
+    state.recoveryActive = Boolean(telemetry.recoveryActive);
+    pushRadarSample(state.radarAngle, state.radarDistance);
     render();
   } catch (error) {
-    els.link.textContent = "offline";
+    state.linkStatus = "DASHBOARD_LOST";
+    els.linkSummary.textContent = "DASHBOARD LOST";
+    els.link.textContent = "DASHBOARD_LOST";
     console.error(error);
+  }
+}
+
+function pushRadarSample(angle, distance) {
+  if (!Number.isFinite(angle) || !Number.isFinite(distance) || distance <= 0) {
+    return;
+  }
+
+  const last = state.radarHistory.at(-1);
+  if (last && last.angle === angle && last.distance === distance) {
+    return;
+  }
+
+  state.radarHistory.push({ angle, distance });
+  if (state.radarHistory.length > 28) {
+    state.radarHistory.shift();
   }
 }
 
@@ -190,9 +322,11 @@ function render() {
   const threat = Math.max(0, Math.min(100, Number(state.threat) || 0));
   const visual = threatVisual(threat);
 
-  els.state.textContent = state.roverState.replace("_", " ");
+  els.state.textContent = state.roverState.replaceAll("_", " ");
   els.mode.textContent = state.mode;
+  els.linkSummary.textContent = formatToken(state.linkStatus);
   els.sequence.textContent = String(state.sequence);
+  els.channel.textContent = CONFIG.channelLabel;
   els.threatFill.style.width = `${threat}%`;
   els.threatFill.style.background = visual.fill;
   els.threatFill.style.boxShadow = visual.glow;
@@ -201,6 +335,16 @@ function render() {
   els.threatBadge.style.borderColor = visual.badgeBorder;
   els.threatBadge.style.background = visual.badgeBg;
   els.threatBadge.style.color = visual.badgeText;
+
+  els.stationState.textContent = state.armed ? "ARMED" : "DISARMED";
+  els.estopState.textContent = state.estop ? "LATCHED" : "CLEAR";
+  els.enable.textContent = state.armed ? "Disarm link" : "Arm link";
+  els.enable.classList.toggle("active", state.armed);
+
+  els.stationArm.textContent = state.armed ? "armed" : "disarmed";
+  els.attackProfile.textContent = state.fault;
+  els.link.textContent = state.linkStatus;
+  els.statusCode.textContent = formatToken(state.statusCode);
   els.frontDistance.textContent = `${state.frontDistance} cm`;
   els.frontStatus.textContent = formatToken(state.frontStatus);
   els.frontStatus.className = statusClass(state.frontStatus);
@@ -212,10 +356,16 @@ function render() {
   els.radarDistanceReadout.textContent = `${state.radarDistance} cm`;
   els.battery.textContent = `${(state.batteryMv / 1000).toFixed(2)} V`;
   els.motors.textContent = `${state.motorLeft} / ${state.motorRight}`;
+  els.recoveryState.textContent = state.safeModeActive
+    ? "safe"
+    : state.recoveryActive
+      ? "recovery"
+      : "idle";
+  els.tlsState.textContent = CONFIG.secureTransport ? "AUTH HTTPS" : "HTTP DEV";
   els.lossValue.textContent = `${state.loss}%`;
   els.delayValue.textContent = `${state.delay} ms`;
 
-  document.body.classList.toggle("safe", state.roverState === "SAFE_MODE");
+  document.body.classList.toggle("safe", state.roverState === "SAFE_MODE" || state.safeModeActive);
   document.body.classList.toggle("attack", state.roverState === "UNDER_ATTACK");
   document.body.classList.toggle(
     "front-blocked",
@@ -231,21 +381,15 @@ function render() {
   document.querySelectorAll("[data-mode]").forEach((button) => {
     button.classList.toggle("active", button.dataset.mode === state.mode);
   });
-  els.loss.value = state.loss;
-  els.delay.value = state.delay;
+  document.querySelectorAll("[data-drive]").forEach((button) => {
+    button.classList.toggle("active-drive", button.dataset.drive === state.activeDrive && state.activeDrive !== "stop");
+  });
+
+  els.loss.value = String(state.loss);
+  els.delay.value = String(state.delay);
 
   renderEvents();
   drawRadar();
-}
-
-function threatLabel(value) {
-  if (value >= 70) {
-    return "Critical";
-  }
-  if (value >= 30) {
-    return "Elevated";
-  }
-  return "Nominal";
 }
 
 function frontStatusFromDistance(distance) {
@@ -373,6 +517,23 @@ function drawRadar() {
     ctx.stroke();
   }
 
+  for (let index = 0; index < state.radarHistory.length; index += 1) {
+    const sample = state.radarHistory[index];
+    const beam = ((sample.angle - 90) * Math.PI) / 180;
+    const sampleRadius = radius * Math.min(1, sample.distance / maxRangeCm);
+    const alpha = (index + 1) / state.radarHistory.length;
+    ctx.fillStyle = `rgba(122, 167, 255, ${0.08 + alpha * 0.22})`;
+    ctx.beginPath();
+    ctx.arc(
+      originX + Math.cos(beam) * sampleRadius,
+      originY + Math.sin(beam) * sampleRadius,
+      3,
+      0,
+      Math.PI * 2,
+    );
+    ctx.fill();
+  }
+
   const beam = ((state.radarAngle - 90) * Math.PI) / 180;
   const beamGradient = ctx.createLinearGradient(
     originX,
@@ -383,7 +544,6 @@ function drawRadar() {
   beamGradient.addColorStop(0, "rgba(255,255,255,0.1)");
   const beamColor = radarBeamColor();
   beamGradient.addColorStop(1, beamColor);
-  ctx.strokeStyle = beamColor;
   ctx.lineWidth = 3;
   ctx.strokeStyle = beamGradient;
   ctx.beginPath();
@@ -391,20 +551,22 @@ function drawRadar() {
   ctx.lineTo(originX + Math.cos(beam) * radius, originY + Math.sin(beam) * radius);
   ctx.stroke();
 
-  const targetRadius = radius * Math.min(1, state.radarDistance / maxRangeCm);
-  ctx.shadowColor = "#f2c94c";
-  ctx.shadowBlur = 12;
-  ctx.fillStyle = "#f2c94c";
-  ctx.beginPath();
-  ctx.arc(
-    originX + Math.cos(beam) * targetRadius,
-    originY + Math.sin(beam) * targetRadius,
-    5,
-    0,
-    Math.PI * 2,
-  );
-  ctx.fill();
-  ctx.shadowBlur = 0;
+  if (state.radarDistance > 0) {
+    const targetRadius = radius * Math.min(1, state.radarDistance / maxRangeCm);
+    ctx.shadowColor = "#f2c94c";
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = "#f2c94c";
+    ctx.beginPath();
+    ctx.arc(
+      originX + Math.cos(beam) * targetRadius,
+      originY + Math.sin(beam) * targetRadius,
+      5,
+      0,
+      Math.PI * 2,
+    );
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
 
   ctx.fillStyle = "#9fb0ac";
   ctx.font = "12px system-ui";
@@ -423,5 +585,9 @@ function radarBeamColor() {
   return "#55d688";
 }
 
-setInterval(refresh, 300);
-refresh();
+setInterval(() => {
+  void refresh();
+}, CONFIG.pollingMs);
+
+render();
+void refresh();

@@ -28,6 +28,10 @@
           <strong id="mode">MANUAL</strong>
         </div>
         <div>
+          <p class="label">Link</p>
+          <strong id="linkSummary">NO SESSION</strong>
+        </div>
+        <div>
           <p class="label">Sequence</p>
           <strong id="sequence">0</strong>
         </div>
@@ -43,6 +47,18 @@
             <button data-mode="MANUAL" class="active">Manual</button>
             <button data-mode="PATROL">Patrol</button>
             <button data-mode="HOLD">Hold</button>
+          </div>
+
+          <div class="station-row" aria-label="Station controls">
+            <button id="enable">Arm link</button>
+            <div class="pill-stack">
+              <span class="mini-label">Station</span>
+              <strong id="stationState">DISARMED</strong>
+            </div>
+            <div class="pill-stack">
+              <span class="mini-label">E-stop</span>
+              <strong id="estopState">CLEAR</strong>
+            </div>
           </div>
 
           <div class="pad" aria-label="Manual drive">
@@ -69,8 +85,16 @@
           </div>
         </div>
 
-        <div class="panel telemetry" aria-label="Telemetry">
+        <div class="panel telemetry" aria-label="System status">
           <dl>
+            <dt>Station arm</dt>
+            <dd id="stationArm">disarmed</dd>
+            <dt>Attack profile</dt>
+            <dd id="attackProfile">NONE</dd>
+            <dt>Link status</dt>
+            <dd id="link">NO_SESSION</dd>
+            <dt>Status code</dt>
+            <dd id="statusCode">IDLE</dd>
             <dt>Front distance</dt>
             <dd id="frontDistance">0 cm</dd>
             <dt>Front status</dt>
@@ -85,8 +109,8 @@
             <dd id="battery">0.00 V</dd>
             <dt>Motors</dt>
             <dd id="motors">0 / 0</dd>
-            <dt>Link</dt>
-            <dd id="link">simulated</dd>
+            <dt>Recovery</dt>
+            <dd id="recoveryState">idle</dd>
             <dt>Channel</dt>
             <dd id="tlsState">secure</dd>
           </dl>
@@ -123,6 +147,7 @@
         </div>
       </section>
     </main>
+    <script src="./config.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>
