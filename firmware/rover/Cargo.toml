@@ -32,7 +32,7 @@ panic-probe = { version = "1", features = ["print-defmt"] }
 static_cell = "2"
 cyw43 = { version = "0.7.0", optional = true }
 cyw43-pio = { version = "0.10.0", optional = true }
-embassy-net = { version = "0.9", features = ["udp", "tcp", "dhcpv4", "medium-ethernet"], optional = true }
+embassy-net = { version = "0.9", features = ["udp", "tcp", "dhcpv4", "proto-ipv4", "medium-ethernet"], optional = true }
 cortex-m = "0.7"
 cortex-m-rt = "0.7"
 
