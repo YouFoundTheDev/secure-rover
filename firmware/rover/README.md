@@ -1,56 +1,49 @@
 # Rover Firmware
 
-Unit A Raspberry Pi Pico 2 W firmware.
+Firmware for **Unit A**, the rover Pico 2 W.
 
-This crate is an Embassy/RP2350 firmware crate. It uses `rover-core` for the
-packet format, state machine, threat scoring, telemetry, and motor safety
-decisions.
+This crate is the embedded runtime that drives the rover hardware and reuses
+the shared protocol and resilience logic from `crates/rover-core`.
 
-Implemented task structure:
+## What it currently does
 
-- motor control
-- ultrasonic front sensing
-- servo radar sweep
-- telemetry publishing
-- command validation
-- LED and buzzer alerts
-- SSD1306 OLED status rendering
-- postcard telemetry serialization
+- receives validated command packets from the station
+- applies link timeout / replay / anomaly handling
+- drives motors
+- reads front distance
+- sweeps the radar servo
+- publishes telemetry
+- keeps local safety behavior alive if the station link is missing
+- renders status on the rover OLED
+- drives buzzer / LED feedback used by the current runtime
 
-Check:
-
-```sh
-cargo check --manifest-path firmware/rover/Cargo.toml --target thumbv8m.main-none-eabihf --no-default-features
-```
-
-Flash after connecting a Pico 2 W probe:
+## Build
 
 ```sh
 cd firmware/rover
-cargo run --release
+cargo check --target thumbv8m.main-none-eabihf --features wifi
+cargo build --release --target thumbv8m.main-none-eabihf --features wifi
 ```
 
-The `wifi` and `led-strip` features are intentionally optional until the final
-CYW43 transport and WS2812 PIO wiring are validated on hardware.
+## Flash
 
-Motor and driver bench test:
+If your usual probe-based setup is working:
 
 ```sh
 cd firmware/rover
-cargo run --release --bin motor_test
+cargo run --release --features wifi
 ```
 
-This test cycles:
+If you are using BOOTSEL:
 
-- all motors forward
-- all motors reverse
-- left side only
-- right side only
-- in-place spin left/right
+```sh
+cd firmware/rover
+picotool load -u -v -x -t elf target/thumbv8m.main-none-eabihf/release/rover-firmware
+```
 
-Before running it:
+## Notes
 
-- lift the rover off the table
-- power the motors from the external motor supply, not from the Pico alone
-- keep `GND` common between Pico and TB6612 boards
-- verify `STBY` is wired to `GP11`
+- the Wi-Fi path is behind the `wifi` feature
+- the rover still keeps its local/offline behavior when the station is absent
+- older bench tests and bring-up binaries were moved out of the main path into
+  `archive/old-experiments/`
