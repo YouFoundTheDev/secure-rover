@@ -30,6 +30,10 @@ pub struct RuntimeView<'a> {
     pub front_distance_cm: Option<u16>,
     pub radar_angle_deg: i16,
     pub radar_distance_cm: Option<u16>,
+    pub wifi_ready: bool,
+    pub link_active: bool,
+    pub threat_score: u8,
+    pub last_sequence: u32,
     pub action: &'a str,
     pub footer: &'a str,
 }
@@ -114,11 +118,26 @@ pub async fn render_runtime(display: &mut OledDisplay, view: &RuntimeView<'_>) -
     let _ = write!(line, "ACTION {}", action_label(view.action));
     draw_line(display, style, 36, &line)?;
 
+    line.clear();
+    if view.link_active {
+        let _ = write!(
+            line,
+            "THR {:03} SEQ {:04}",
+            view.threat_score,
+            view.last_sequence % 10_000
+        );
+    } else if view.wifi_ready {
+        let _ = write!(line, "WIFI OK  UDP WAIT");
+    } else {
+        let _ = write!(line, "WIFI WAIT");
+    }
+    draw_line(display, style, 45, &line)?;
+
     let footer = footer_label(view.footer);
     if !footer.is_empty() {
         line.clear();
         let _ = write!(line, "{footer}");
-        draw_line(display, style, 45, &line)?;
+        draw_line(display, style, 54, &line)?;
     }
 
     display.flush().await.map_err(|_| ())
