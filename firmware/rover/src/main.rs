@@ -12,7 +12,10 @@ mod local_nav;
 mod rp2350_boot;
 mod servo;
 mod ultrasonic;
+#[cfg(feature = "wifi")]
+mod wifi_link;
 
+use app::RoverFirmware;
 use buzzer::Buzzer;
 use defmt::info;
 use display::{OledDisplay, OledI2c, RuntimeView};
@@ -34,7 +37,11 @@ use local_nav::{
     choose_direction, clearance_label, empty_scan_samples, turn_duration_ms, DirectionDecision,
     ScanSample,
 };
-use rover_core::{MotorOutput, RoverState};
+use rover_core::{LinkReport, Mode, MotorOutput, RoverState, SafetyAction, StatusCode};
+#[cfg(feature = "wifi")]
+use rover_core::LinkStatus;
+#[cfg(feature = "wifi")]
+use rover_core::{encode_telemetry_packet, TelemetryFlags, TelemetryPacket, TelemetryPayload};
 use servo::RadarServo;
 use ultrasonic::HcSr04;
 use {defmt_rtt as _, panic_probe as _};
@@ -45,7 +52,12 @@ type Drive = RoverDrive<GpioOut, Motor, Motor, Motor, Motor>;
 bind_interrupts!(struct Irqs {
     I2C1_IRQ => i2c::InterruptHandler<I2C1>;
     PIO0_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO0>;
-    DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>;
+    #[cfg(feature = "wifi")]
+    PIO1_IRQ_0 => embassy_rp::pio::InterruptHandler<embassy_rp::peripherals::PIO1>;
+    DMA_IRQ_0 =>
+        embassy_rp::dma::InterruptHandler<DMA_CH0>,
+        #[cfg(feature = "wifi")]
+        embassy_rp::dma::InterruptHandler<embassy_rp::peripherals::DMA_CH1>;
 });
 
 struct GpioOut(Output<'static>);
@@ -72,10 +84,37 @@ impl PwmOutput for MotorPwm {
     }
 }
 
+#[cfg(feature = "wifi")]
+struct WifiDeferred {
+    spawner: Spawner,
+    pio1: embassy_rp::Peri<'static, embassy_rp::peripherals::PIO1>,
+    pwr_pin: embassy_rp::Peri<'static, embassy_rp::peripherals::PIN_23>,
+    dio_pin: embassy_rp::Peri<'static, embassy_rp::peripherals::PIN_24>,
+    cs_pin: embassy_rp::Peri<'static, embassy_rp::peripherals::PIN_25>,
+    clk_pin: embassy_rp::Peri<'static, embassy_rp::peripherals::PIN_29>,
+    dma: embassy_rp::Peri<'static, embassy_rp::peripherals::DMA_CH1>,
+}
+
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) {
+async fn main(spawner: Spawner) {
+    #[cfg(not(feature = "wifi"))]
+    let _ = &spawner;
+
     let p = embassy_rp::init(Default::default());
     info!("Unit A rover local demo firmware boot");
+
+    #[cfg(feature = "wifi")]
+    let wifi = Some(WifiDeferred {
+        spawner,
+        pio1: p.PIO1,
+        pwr_pin: p.PIN_23,
+        dio_pin: p.PIN_24,
+        cs_pin: p.PIN_25,
+        clk_pin: p.PIN_29,
+        dma: p.DMA_CH1,
+    });
+    #[cfg(not(feature = "wifi"))]
+    let wifi = ();
 
     let i2c: OledI2c = I2c::new_async(p.I2C1, p.PIN_3, p.PIN_2, Irqs, Default::default());
     let display = display::init(i2c).await;
@@ -163,6 +202,7 @@ async fn main(_spawner: Spawner) {
         servo,
         leds,
         buzzer,
+        command: RoverFirmware::new(),
         state: RoverState::Boot,
         last_front_distance: None,
         last_radar_angle: 0,
@@ -183,6 +223,10 @@ async fn main(_spawner: Spawner) {
         right_blocked_until_ms: 0,
         commit_until_ms: 0,
         prefer_left_on_tie: true,
+        telemetry_sequence: 0,
+        last_telemetry_ms: 0,
+        #[cfg(feature = "wifi")]
+        wifi,
     };
 
     rover.run().await;
@@ -196,6 +240,7 @@ struct LocalRover {
     servo: RadarServo,
     leds: LedController,
     buzzer: Buzzer,
+    command: RoverFirmware,
     state: RoverState,
     last_front_distance: Option<u16>,
     last_radar_angle: i16,
@@ -216,6 +261,10 @@ struct LocalRover {
     right_blocked_until_ms: u32,
     commit_until_ms: u32,
     prefer_left_on_tie: bool,
+    telemetry_sequence: u32,
+    last_telemetry_ms: u32,
+    #[cfg(feature = "wifi")]
+    wifi: Option<WifiDeferred>,
 }
 
 enum ScanOutcome {
@@ -225,8 +274,23 @@ enum ScanOutcome {
 }
 
 impl LocalRover {
+    async fn wait_with_link(&mut self, total_ms: u64) {
+        let mut remaining = total_ms;
+        while remaining > 0 {
+            self.poll_command_link();
+            self.publish_telemetry_if_due();
+
+            let slice = remaining.min(50);
+            Timer::after(Duration::from_millis(slice)).await;
+            remaining -= slice;
+        }
+    }
+
     async fn run(&mut self) -> ! {
         loop {
+            self.poll_command_link();
+            self.publish_telemetry_if_due();
+
             match self.state {
                 RoverState::Boot => self.boot_sequence().await,
                 RoverState::Ready => self.ready_step().await,
@@ -262,13 +326,29 @@ impl LocalRover {
                 footer,
             )
             .await;
-            Timer::after(Duration::from_millis(BOOT_ANIMATION_MS)).await;
+            self.wait_with_link(BOOT_ANIMATION_MS).await;
         }
 
         self.buzzer.boot_chirp().await;
         self.motor_self_test().await;
         self.servo.center();
+        self.start_wifi_if_pending();
         self.state = RoverState::Ready;
+    }
+
+    fn start_wifi_if_pending(&mut self) {
+        #[cfg(feature = "wifi")]
+        if let Some(wifi) = self.wifi.take() {
+            wifi_link::start(
+                &wifi.spawner,
+                wifi.pio1,
+                wifi.pwr_pin,
+                wifi.dio_pin,
+                wifi.cs_pin,
+                wifi.clk_pin,
+                wifi.dma,
+            );
+        }
     }
 
     async fn motor_self_test(&mut self) {
@@ -284,24 +364,24 @@ impl LocalRover {
             let _ = display::render_boot(&mut self.display, "TEST", "RUN", "READY", "READY", label)
                 .await;
             self.drive.run_single_forward(motor, SELF_TEST_SINGLE_DUTY);
-            Timer::after(Duration::from_millis(SELF_TEST_SINGLE_MS)).await;
+            self.wait_with_link(SELF_TEST_SINGLE_MS).await;
             self.drive.stop_all();
-            Timer::after(Duration::from_millis(SELF_TEST_PAUSE_MS)).await;
+            self.wait_with_link(SELF_TEST_PAUSE_MS).await;
         }
 
         let _ =
             display::render_boot(&mut self.display, "TEST", "ALL", "READY", "READY", "FWD").await;
         self.drive.forward_all(SELF_TEST_DRIVE_DUTY);
-        Timer::after(Duration::from_millis(SELF_TEST_DRIVE_MS)).await;
+        self.wait_with_link(SELF_TEST_DRIVE_MS).await;
         self.drive.stop_all();
-        Timer::after(Duration::from_millis(SELF_TEST_PAUSE_MS)).await;
+        self.wait_with_link(SELF_TEST_PAUSE_MS).await;
 
         let _ =
             display::render_boot(&mut self.display, "TEST", "ALL", "READY", "READY", "REV").await;
         self.drive.reverse_all(SELF_TEST_DRIVE_DUTY);
-        Timer::after(Duration::from_millis(SELF_TEST_DRIVE_MS)).await;
+        self.wait_with_link(SELF_TEST_DRIVE_MS).await;
         self.drive.stop_all();
-        Timer::after(Duration::from_millis(SELF_TEST_PAUSE_MS)).await;
+        self.wait_with_link(SELF_TEST_PAUSE_MS).await;
     }
 
     async fn ready_step(&mut self) {
@@ -309,14 +389,28 @@ impl LocalRover {
         self.render_leds(ActionLight::Ready).await;
         self.render_runtime("READY", "CLEAR").await;
         self.ready_audio().await;
-        Timer::after(Duration::from_millis(READY_PAUSE_MS)).await;
+        self.wait_with_link(READY_PAUSE_MS).await;
+
+        if self.command.link_active() && self.command.telemetry().mode == Mode::Hold {
+            return;
+        }
+
         self.state = RoverState::Patrol;
     }
 
     async fn manual_step(&mut self) {
+        if self.command.link_active() {
+            self.sync_command_observations();
+            self.drive.apply(self.command.motors());
+            self.render_runtime("MANUAL", "REMOTE").await;
+            self.wait_with_link(PATROL_GUARD_STEP_MS).await;
+            self.drive.stop_all();
+            return;
+        }
+
         self.drive.stop_all();
         self.render_runtime("MANUAL", "LOCAL HOLD").await;
-        Timer::after(Duration::from_millis(250)).await;
+        self.wait_with_link(250).await;
         self.state = RoverState::Ready;
     }
 
@@ -328,7 +422,7 @@ impl LocalRover {
             self.invalid_front_cycles = self.invalid_front_cycles.saturating_add(1);
             self.render_runtime("PATROL", "NO ECHO").await;
             if self.drive_forward_guarded(true).await {
-                Timer::after(Duration::from_millis(PATROL_PAUSE_MS)).await;
+                self.wait_with_link(PATROL_PAUSE_MS).await;
             } else {
                 self.drive.stop_all();
                 self.obstacle_audio().await;
@@ -379,7 +473,7 @@ impl LocalRover {
             }
 
             if self.drive_forward_guarded(cautious).await {
-                Timer::after(Duration::from_millis(PATROL_PAUSE_MS)).await;
+                self.wait_with_link(PATROL_PAUSE_MS).await;
             } else {
                 self.drive.stop_all();
                 self.note_blocked_direction(0);
@@ -399,7 +493,7 @@ impl LocalRover {
 
         self.drive.stop_all();
         self.render_runtime("SCAN", "NARROW").await;
-        Timer::after(Duration::from_millis(PATROL_PAUSE_MS)).await;
+        self.wait_with_link(PATROL_PAUSE_MS).await;
         self.scan_and_choose().await;
     }
 
@@ -450,7 +544,7 @@ impl LocalRover {
                 let servo_angle = *angle_deg * SERVO_DIRECTION_SIGN;
                 self.render_leds(ActionLight::Scan).await;
                 self.servo.move_to_angle(servo_angle).await;
-                Timer::after(Duration::from_millis(SCAN_SETTLE_MS)).await;
+                self.wait_with_link(SCAN_SETTLE_MS).await;
 
                 let radar_distance = self.radar_sensor.read_max_of(RADAR_RETRY_COUNT).await;
                 let distance = if *angle_deg == 0 {
@@ -557,7 +651,7 @@ impl LocalRover {
     async fn unstick_recovery_turn(&mut self) {
         self.render_runtime("UNSTICK", "REVERSE").await;
         self.drive.reverse_all(BACKOFF_DUTY);
-        Timer::after(Duration::from_millis(UNSTICK_REVERSE_MS)).await;
+        self.wait_with_link(UNSTICK_REVERSE_MS).await;
         self.drive.stop_all();
 
         let escape_angle = self
@@ -597,13 +691,13 @@ impl LocalRover {
         self.servo
             .move_to_angle(-SHOULDER_CHECK_ANGLE_DEG * SERVO_DIRECTION_SIGN)
             .await;
-        Timer::after(Duration::from_millis(SCAN_SETTLE_MS)).await;
+        self.wait_with_link(SCAN_SETTLE_MS).await;
         let left = self.radar_sensor.read_max_of(RADAR_RETRY_COUNT).await;
 
         self.servo
             .move_to_angle(SHOULDER_CHECK_ANGLE_DEG * SERVO_DIRECTION_SIGN)
             .await;
-        Timer::after(Duration::from_millis(SCAN_SETTLE_MS)).await;
+        self.wait_with_link(SCAN_SETTLE_MS).await;
         let right = self.radar_sensor.read_max_of(RADAR_RETRY_COUNT).await;
 
         self.servo.center();
@@ -648,7 +742,21 @@ impl LocalRover {
         self.render_leds(ActionLight::UnderAttack).await;
         self.render_runtime("ALERT", "UNDER ATTACK").await;
         self.buzzer.under_attack_alert().await;
-        Timer::after(Duration::from_millis(450)).await;
+        self.wait_with_link(450).await;
+
+        if self.command.link_active() {
+            self.poll_command_link();
+            match self.command.telemetry().state {
+                RoverState::SafeMode => self.state = RoverState::SafeMode,
+                RoverState::UnderAttack => self.state = RoverState::UnderAttack,
+                RoverState::Recovery => self.state = RoverState::Recovery,
+                RoverState::Manual => self.state = RoverState::Manual,
+                RoverState::Patrol => self.state = RoverState::Patrol,
+                _ => self.state = RoverState::Recovery,
+            }
+            return;
+        }
+
         self.state = RoverState::Recovery;
     }
 
@@ -661,7 +769,11 @@ impl LocalRover {
         let ticks = SAFE_RETRY_DELAY_MS / 100;
         for _ in 0..ticks {
             self.render_leds(ActionLight::Safe).await;
-            Timer::after(Duration::from_millis(100)).await;
+            self.wait_with_link(100).await;
+        }
+
+        if self.command.link_active() && self.command.telemetry().state == RoverState::SafeMode {
+            return;
         }
 
         let front = self.front_sensor.read_min_of(FRONT_RETRY_COUNT).await;
@@ -706,11 +818,11 @@ impl LocalRover {
 
             self.render_runtime("BACK", "REVERSE").await;
             self.drive.reverse_all(BACKOFF_DUTY);
-            Timer::after(Duration::from_millis(BACKOFF_STEP_MS)).await;
+            self.wait_with_link(BACKOFF_STEP_MS).await;
             self.drive.stop_all();
             elapsed_ms += BACKOFF_STEP_MS;
 
-            Timer::after(Duration::from_millis(PATROL_MEASURE_SETTLE_MS)).await;
+            self.wait_with_link(PATROL_MEASURE_SETTLE_MS).await;
             latest = self.front_sensor.read_min_of(1).await;
             self.last_front_distance = latest;
 
@@ -742,11 +854,11 @@ impl LocalRover {
 
             let step_ms = remaining_ms.min(PATROL_GUARD_STEP_MS);
             self.drive.forward_all(drive_duty);
-            Timer::after(Duration::from_millis(step_ms)).await;
+            self.wait_with_link(step_ms).await;
             self.drive.stop_all();
             remaining_ms -= step_ms;
 
-            Timer::after(Duration::from_millis(PATROL_MEASURE_SETTLE_MS)).await;
+            self.wait_with_link(PATROL_MEASURE_SETTLE_MS).await;
             let front = self.front_sensor.read_min_of(1).await;
             self.last_front_distance = front;
             if matches!(front, Some(cm) if cm < STOP_THRESHOLD_CM) {
@@ -778,12 +890,12 @@ impl LocalRover {
                 });
             }
 
-            Timer::after(Duration::from_millis(step_ms)).await;
+            self.wait_with_link(step_ms).await;
             self.drive.stop_all();
             remaining_ms -= step_ms;
             elapsed_ms += step_ms;
 
-            Timer::after(Duration::from_millis(PATROL_MEASURE_SETTLE_MS)).await;
+            self.wait_with_link(PATROL_MEASURE_SETTLE_MS).await;
             let front = self.front_sensor.read_min_of(1).await;
             self.last_front_distance = front;
 
@@ -797,7 +909,7 @@ impl LocalRover {
             }
         }
 
-        Timer::after(Duration::from_millis(TURN_SETTLE_MS)).await;
+        self.wait_with_link(TURN_SETTLE_MS).await;
         true
     }
 
@@ -836,15 +948,163 @@ impl LocalRover {
     }
 
     async fn render_runtime(&mut self, action: &'static str, footer: &'static str) {
+        self.sync_command_observations();
+
         let view = RuntimeView {
             state: self.state,
             front_distance_cm: self.last_front_distance,
             radar_angle_deg: self.last_radar_angle,
             radar_distance_cm: self.last_radar_distance,
+            wifi_ready: wifi_link_ready(),
+            link_active: self.command.link_active(),
+            threat_score: self.command.threat_score(),
+            last_sequence: self.command.last_sequence(),
             action,
             footer,
         };
         let _ = display::render_runtime(&mut self.display, &view).await;
+    }
+
+    #[allow(dead_code)]
+    async fn handle_command_bytes(&mut self, bytes: &[u8]) {
+        if let Some(report) = self.command.receive_command_bytes(bytes, now_ms()) {
+            self.apply_command_report(report);
+        }
+    }
+
+    fn poll_command_link(&mut self) {
+        #[cfg(feature = "wifi")]
+        while let Some(packet) = wifi_link::try_recv_control_packet() {
+            if let Some(report) = self.command.receive_command_bytes(&packet, now_ms()) {
+                self.apply_command_report(report);
+            }
+        }
+
+        self.sync_command_observations();
+
+        if let Some(report) = self.command.tick_link(now_ms()) {
+            self.apply_command_report(report);
+        }
+    }
+
+    fn sync_command_observations(&mut self) {
+        if let Some(front_cm) = self.last_front_distance {
+            self.command.update_front_ultrasonic(front_cm);
+        }
+
+        if let Some(radar_cm) = self.last_radar_distance {
+            self.command.update_radar_ultrasonic(radar_cm);
+        }
+    }
+
+    fn apply_command_report(&mut self, report: LinkReport) {
+        if !self.command.link_active() {
+            return;
+        }
+
+        match report.action {
+            SafetyAction::EnterSafeMode => {
+                self.drive.stop_all();
+                self.state = RoverState::SafeMode;
+            }
+            SafetyAction::StopMotors => {
+                self.drive.stop_all();
+                self.state = match report.state {
+                    RoverState::SafeMode => RoverState::SafeMode,
+                    RoverState::UnderAttack => RoverState::UnderAttack,
+                    RoverState::Recovery => RoverState::Recovery,
+                    _ => RoverState::Ready,
+                };
+            }
+            SafetyAction::LimitMotion => {
+                self.drive.stop_all();
+                self.state = match report.state {
+                    RoverState::SafeMode => RoverState::SafeMode,
+                    RoverState::Recovery => RoverState::Recovery,
+                    _ => RoverState::UnderAttack,
+                };
+            }
+            SafetyAction::AcceptCommand => {
+                if report.state == RoverState::Recovery {
+                    self.state = RoverState::Recovery;
+                    return;
+                }
+
+                self.state = match self.command.telemetry().mode {
+                    Mode::Manual => RoverState::Manual,
+                    Mode::Patrol => {
+                        if matches!(self.state, RoverState::Boot | RoverState::SafeMode) {
+                            self.state
+                        } else {
+                            RoverState::Patrol
+                        }
+                    }
+                    Mode::Hold => RoverState::Ready,
+                };
+            }
+        }
+    }
+
+    #[cfg(feature = "wifi")]
+    fn publish_telemetry_if_due(&mut self) {
+        let now = now_ms();
+        if self.last_telemetry_ms != 0
+            && now.wrapping_sub(self.last_telemetry_ms) < WIFI_TELEMETRY_PERIOD_MS
+        {
+            return;
+        }
+
+        self.last_telemetry_ms = now;
+        self.telemetry_sequence = self.telemetry_sequence.wrapping_add(1);
+
+        let payload = self.telemetry_payload();
+        let packet = TelemetryPacket {
+            sequence: self.telemetry_sequence,
+            tick_ms: now,
+            payload,
+        };
+        wifi_link::queue_telemetry_packet(encode_telemetry_packet(&packet));
+    }
+
+    #[cfg(not(feature = "wifi"))]
+    fn publish_telemetry_if_due(&mut self) {}
+
+    #[cfg(feature = "wifi")]
+    fn telemetry_payload(&self) -> TelemetryPayload {
+        let command_telemetry = self.command.telemetry();
+        let link_status = if self.command.link_active() {
+            command_telemetry.link_status
+        } else if wifi_link_ready() {
+            LinkStatus::NoSession
+        } else {
+            LinkStatus::NoSession
+        };
+
+        let mut flags = TelemetryFlags::NONE;
+        if self.state == RoverState::SafeMode {
+            flags = flags.with(TelemetryFlags::SAFE_MODE_ACTIVE);
+        }
+        if self.state == RoverState::Recovery {
+            flags = flags.with(TelemetryFlags::RECOVERY_ACTIVE);
+        }
+
+        TelemetryPayload {
+            state: self.state,
+            mode: if self.command.link_active() {
+                command_telemetry.mode
+            } else {
+                local_mode_for_state(self.state)
+            },
+            link_status,
+            status_code: status_for_state(self.state),
+            threat_score: self.command.threat_score(),
+            flags,
+            front_distance_cm: self.last_front_distance.unwrap_or(0),
+            radar_angle_deg: self.last_radar_angle,
+            radar_distance_cm: self.last_radar_distance.unwrap_or(0),
+            battery_mv: 7400,
+            last_sequence: self.command.last_sequence(),
+        }
     }
 
     fn note_blocked_direction(&mut self, angle: i16) {
@@ -921,6 +1181,36 @@ fn front_allows_drive(front: Option<u16>, committed: bool) -> bool {
 
 fn cooldown_elapsed(now: u32, last: u32, cooldown_ms: u32) -> bool {
     last == 0 || now.wrapping_sub(last) >= cooldown_ms
+}
+
+fn local_mode_for_state(state: RoverState) -> Mode {
+    match state {
+        RoverState::Manual => Mode::Manual,
+        RoverState::Patrol => Mode::Patrol,
+        _ => Mode::Hold,
+    }
+}
+
+fn status_for_state(state: RoverState) -> StatusCode {
+    match state {
+        RoverState::Boot => StatusCode::Idle,
+        RoverState::Ready => StatusCode::Holding,
+        RoverState::Manual => StatusCode::ManualControl,
+        RoverState::Patrol => StatusCode::Patrolling,
+        RoverState::UnderAttack => StatusCode::UnderAttack,
+        RoverState::SafeMode => StatusCode::SafeMode,
+        RoverState::Recovery => StatusCode::Recovering,
+    }
+}
+
+#[cfg(feature = "wifi")]
+fn wifi_link_ready() -> bool {
+    wifi_link::is_ready()
+}
+
+#[cfg(not(feature = "wifi"))]
+fn wifi_link_ready() -> bool {
+    false
 }
 
 fn pwm_motor_config() -> PwmConfig {
