@@ -1705,6 +1705,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "station-core"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.2",
+ "postcard",
+ "rover-core",
+ "serde",
+]
+
+[[package]]
 name = "station-firmware"
 version = "0.1.0"
 dependencies = [
@@ -1730,6 +1740,7 @@ dependencies = [
  "serde",
  "ssd1306",
  "static_cell",
+ "station-core",
 ]
 
 [[package]]
