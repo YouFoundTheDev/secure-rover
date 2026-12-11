@@ -10,11 +10,12 @@ wifi = ["dep:embassy-net", "dep:cyw43", "dep:cyw43-pio"]
 
 [dependencies]
 rover-core = { path = "../../crates/rover-core", default-features = false, features = ["serde"] }
+station-core = { path = "../../crates/station-core", default-features = false }
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread"] }
 embassy-rp = { version = "0.10.0", features = ["rp235xa", "time-driver", "critical-section-impl", "defmt", "imagedef-none"] }
 embassy-time = "0.5.1"
 embassy-sync = "0.8.0"
-embassy-net = { version = "0.9", features = ["udp", "tcp", "dhcpv4", "medium-ethernet"], optional = true }
+embassy-net = { version = "0.9", features = ["udp", "tcp", "dhcpv4", "proto-ipv4", "medium-ethernet"], optional = true }
 cyw43 = { version = "0.7.0", optional = true }
 cyw43-pio = { version = "0.10.0", optional = true }
 embedded-hal = "1.0"

@@ -6,6 +6,7 @@ CERT_DIR="${ROOT_DIR}/certs"
 CERT_FILE="${CERT_DIR}/dashboard.crt"
 KEY_FILE="${CERT_DIR}/dashboard.key"
 HTTPS_ADDR="127.0.0.1:8443"
+DASHBOARD_TOKEN="${DASHBOARD_TOKEN:-rover-2026-local}"
 
 mkdir -p "${CERT_DIR}"
 
@@ -24,10 +25,12 @@ fi
 
 echo "HTTPS dashboard: https://${HTTPS_ADDR}/"
 echo "The certificate is self-signed for local demo use."
+echo "Dashboard API token: ${DASHBOARD_TOKEN}"
 
 cd "${ROOT_DIR}"
 cargo run -p station-sim -- \
   --https \
   --addr "${HTTPS_ADDR}" \
   --cert "${CERT_FILE}" \
-  --key "${KEY_FILE}"
+  --key "${KEY_FILE}" \
+  --token "${DASHBOARD_TOKEN}"
