@@ -1,6 +1,6 @@
 # Secure Autonomous Rover Under Simulated Electronic Warfare
 
-Student embedded project built around a small autonomous rover, a separate
+Embedded project built around a small autonomous rover, a separate
 control station, and a browser dashboard.
 
 The project has three layers:
