@@ -113,8 +113,6 @@ async fn main(spawner: Spawner) {
         clk_pin: p.PIN_29,
         dma: p.DMA_CH1,
     });
-    #[cfg(not(feature = "wifi"))]
-    let wifi = ();
 
     let i2c: OledI2c = I2c::new_async(p.I2C1, p.PIN_3, p.PIN_2, Irqs, Default::default());
     let display = display::init(i2c).await;

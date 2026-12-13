@@ -15,8 +15,10 @@ use embassy_rp::{
     bind_interrupts,
     gpio::{Input, Pull},
     i2c::{self, I2c},
-    peripherals::{DMA_CH0, I2C1, PIO0},
+    peripherals::I2C1,
 };
+#[cfg(feature = "wifi")]
+use embassy_rp::peripherals::{DMA_CH0, PIO0};
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use embedded_graphics::{
     mono_font::{ascii::FONT_5X8, MonoTextStyleBuilder},
@@ -29,9 +31,10 @@ use rover_core::{FaultMode, LinkStatus, Mode, RoverState};
 #[cfg(feature = "wifi")]
 use rover_core::decode_telemetry_packet;
 use ssd1306::{mode, prelude::*, I2CDisplayInterface, Ssd1306Async};
+#[cfg(feature = "wifi")]
+use station_core::{decode_dashboard_command, encode_station_report};
 use station_core::{
-    decode_dashboard_command, encode_station_report, AuthoritySource, DashboardCommandState,
-    REMOTE_AUTHORITY_TIMEOUT_MS, StationRuntime,
+    AuthoritySource, DashboardCommandState, REMOTE_AUTHORITY_TIMEOUT_MS, StationRuntime,
 };
 use {defmt_rtt as _, panic_probe as _};
 
@@ -78,7 +81,7 @@ async fn main(spawner: Spawner) {
         dma: p.DMA_CH0,
     });
     #[cfg(not(feature = "wifi"))]
-    let wifi = ();
+    let mut wifi = ();
 
     let i2c = I2c::new_async(p.I2C1, p.PIN_3, p.PIN_2, Irqs, Default::default());
     let interface = I2CDisplayInterface::new(i2c);
@@ -426,6 +429,9 @@ fn receive_rover_telemetry(runtime: &mut StationRuntime) {
 }
 
 fn receive_dashboard_commands(remote: &mut RemoteSourceState) {
+    #[cfg(not(feature = "wifi"))]
+    let _ = remote;
+
     #[cfg(feature = "wifi")]
     while let Some(packet) = wifi_link::try_recv_dashboard_command() {
         if let Ok(command) = decode_dashboard_command(&packet) {
