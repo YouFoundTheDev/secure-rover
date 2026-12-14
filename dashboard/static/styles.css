@@ -242,8 +242,8 @@ body.front-near .radar {
 .workspace {
   min-height: 0;
   display: grid;
-  grid-template-columns: 300px minmax(620px, 1.45fr) 340px;
-  grid-template-rows: 390px 320px;
+  grid-template-columns: 300px minmax(360px, 1fr) 340px;
+  grid-template-rows: auto auto;
   gap: 14px;
   align-items: stretch;
   overflow: visible;
@@ -279,17 +279,14 @@ body.front-near .radar {
   grid-row: 1;
   padding: 14px;
   display: grid;
-  grid-template-rows: auto auto 1fr auto;
-  min-height: 390px;
+  grid-auto-rows: auto;
+  align-content: start;
 }
 
 .faults {
   grid-column: 1;
   grid-row: 2;
   padding: 14px;
-  min-height: 280px;
-  height: 100%;
-  overflow: auto;
 }
 
 .radar {
@@ -298,16 +295,14 @@ body.front-near .radar {
   padding: 14px;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
-  min-height: 0;
-  height: 100%;
+  min-height: 460px;
   overflow: hidden;
 }
 
 .telemetry {
   grid-column: 3;
   grid-row: 1;
-  padding: 18px;
-  min-height: 390px;
+  padding: 14px;
 }
 
 .log {
@@ -315,7 +310,6 @@ body.front-near .radar {
   grid-row: 2;
   padding: 14px;
   min-height: 280px;
-  height: 100%;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   overflow: hidden;
@@ -323,6 +317,7 @@ body.front-near .radar {
 }
 
 .radar-stage {
+  position: relative;
   min-height: 0;
   height: 100%;
   overflow: hidden;
@@ -441,10 +436,11 @@ body.front-near .radar {
 }
 
 canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
-  min-height: 0;
   border-radius: 4px;
 }
 
@@ -459,7 +455,7 @@ dt {
   min-width: 0;
   color: var(--muted);
   font-weight: 650;
-  padding: 12px 0;
+  padding: 8px 0;
   border-bottom: 1px solid rgba(52, 66, 70, 0.55);
 }
 
@@ -469,7 +465,7 @@ dd {
   font-weight: 800;
   text-align: right;
   white-space: nowrap;
-  padding: 12px 0;
+  padding: 8px 0;
   border-bottom: 1px solid rgba(52, 66, 70, 0.55);
 }
 
@@ -549,10 +545,11 @@ ol {
   margin: 0;
   padding: 0;
   min-height: 0;
-  height: 100%;
+  max-height: 300px;
   overflow: auto;
   overflow-anchor: none;
   display: grid;
+  align-content: start;
   gap: 8px;
 }
 
@@ -594,9 +591,25 @@ body.attack .status-band > div:first-child strong {
   }
 
   .workspace {
-    grid-template-columns: minmax(280px, 0.8fr) minmax(420px, 1.2fr);
-    grid-template-rows: auto minmax(420px, 60vh) 280px;
+    grid-template-columns: minmax(280px, 0.8fr) minmax(320px, 1.2fr);
+    grid-template-rows: auto auto auto;
     overflow: visible;
+  }
+
+  .status-band {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .status-band > div {
+    border-bottom: 1px solid var(--line-soft);
+  }
+
+  .status-band > div:nth-child(3n) {
+    border-right: 0;
+  }
+
+  .status-band > div:nth-last-child(-n + 3) {
+    border-bottom: 0;
   }
 
   .controls {
@@ -622,7 +635,6 @@ body.attack .status-band > div:first-child strong {
   .log {
     grid-column: 2;
     grid-row: 3;
-    height: 280px;
   }
 }
 
@@ -653,6 +665,10 @@ body.attack .status-band > div:first-child strong {
 
   .status-band > div {
     border-right: 0;
+    border-bottom: 1px solid var(--line-soft);
+  }
+
+  .status-band > div:nth-last-child(-n + 3) {
     border-bottom: 1px solid var(--line-soft);
   }
 
